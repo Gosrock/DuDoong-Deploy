@@ -1,0 +1,88 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  두둥 운영 외부 헬스 체크 (Deploy #127): Route53 이 밖에서 https://dudoong.com 헬스 경로를 30초마다 부르고,
+  실패하면 메일로 알린다. Route53 헬스 체크 지표는 us-east-1 에만 있어 이 스택은 us-east-1 에 배포한다.
+
+# 배포 (관리자 프로필, us-east-1). SSM 값은 리전마다 따로라 알림 메일을 서울 SSM 에서 읽어 넘긴다. 런북: infra/MONITORING-RUNBOOK.md
+#   EMAIL=$(aws ssm get-parameter --name /dudoong/infra/alert-email --region ap-northeast-2 --profile dudoong-infra-admin --query Parameter.Value --output text)
+#   aws cloudformation deploy --stack-name dudoong-monitoring-healthcheck --template-file infra/monitoring-healthcheck.yml \
+#     --region us-east-1 --profile dudoong-infra-admin --parameter-overrides AlertEmail="$EMAIL" --no-execute-changeset
+
+Parameters:
+  AlertEmail:
+    Type: String
+    AllowedPattern: ".+@.+"
+    Description: 알림 받을 이메일 (서울 SSM /dudoong/infra/alert-email 과 같은 값)
+  DomainName:
+    Type: String
+    Default: dudoong.com
+  HealthPath:
+    Type: String
+    Default: /api/v1/examples/health
+    Description: 백엔드 ExampleController GET /api/v1/examples/health (인증 없음, nginx /api 경로 → 백엔드). 해외 IP 차단 대상 아님
+
+Rules:
+  UsEast1Only:
+    Assertions:
+      - Assert: !Equals [!Ref "AWS::Region", us-east-1]
+        AssertDescription: Route53 헬스 체크 지표(AWS/Route53)는 us-east-1 에만 있다 — --region us-east-1 로 배포
+
+Resources:
+  # HTTPS + SNI, 2xx·3xx 면 정상. 확인 지역은 최소 3곳만 (요청 수·로그를 줄인다)
+  HealthCheck:
+    Type: AWS::Route53::HealthCheck
+    Properties:
+      HealthCheckConfig:
+        Type: HTTPS
+        FullyQualifiedDomainName: !Ref DomainName
+        Port: 443
+        ResourcePath: !Ref HealthPath
+        EnableSNI: true
+        RequestInterval: 30
+        FailureThreshold: 3
+        Regions:
+          - us-east-1
+          - ap-northeast-1
+          - ap-southeast-1
+      HealthCheckTags:
+        - Key: Name
+          Value: dudoong-prod-https
+
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: dudoong-ops-alert
+      DisplayName: DuDoong Ops
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # 헬스 체크 지표가 끊겨도(헬스 체크 삭제 등) 장애로 본다
+  HealthCheckAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: dudoong-prod-https-health
+      AlarmDescription: !Sub "https://${DomainName}${HealthPath} 외부 헬스 체크 실패 — 서버·nginx·백엔드·인증서 중 하나가 죽음"
+      Namespace: AWS/Route53
+      MetricName: HealthCheckStatus
+      Dimensions:
+        - Name: HealthCheckId
+          Value: !Ref HealthCheck
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+Outputs:
+  HealthCheckId:
+    Value: !Ref HealthCheck
+  AlertTopicArn:
+    Value: !Ref AlertTopic
