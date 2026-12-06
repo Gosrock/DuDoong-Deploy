@@ -101,7 +101,9 @@ Resources:
           MetricValue: $.rt
           Unit: Seconds
 
-  # 백엔드 로그 패턴 "[시각] [traceId] [%-5level] ..." → ERROR 는 "[ERROR]" (Backend DuDoong-Api application.yml logging.pattern.console).
+  # 백엔드 로그 패턴 (Backend DuDoong-Api application.yml logging.pattern.console) — 어느 쪽이든 레벨 칸이 "[%-5level]" 라 ERROR 는 "[ERROR]":
+  #   지금(2.5.16)   "[HH:mm:ss.SSS] [traceId] [LEVEL] logger - msg"
+  #   Backend #970 뒤 "[yyyy-MM-dd HH:mm:ss.SSS] [스레드] [traceId] [u:userId] [LEVEL] logger - msg"
   # 운영은 ROOT WARN 이라 INFO 는 안 남는다. 스택 트레이스 줄에는 "[ERROR]" 가 없어 오류 한 건이 한 번만 센다
   BackendErrorFilter:
     Type: AWS::Logs::MetricFilter
@@ -216,7 +218,7 @@ Resources:
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref AlertTopic]
-      OKActions: [!Ref AlertTopic]
+      # 1건만으로 울리는 알람이라 복구(OK) 메일은 보내지 않는다 — 울렸다 꺼졌다 하며 메일이 쌓이지 않게
 
   # ---------- 알람: EC2 (지표가 빠지면 = 인스턴스 정지 등 → 이전 상태 유지) ----------
   # 하드웨어·호스트 문제 → 다른 호스트로 자동 복구 (EBS·EIP·인스턴스 ID 그대로)
@@ -342,12 +344,12 @@ Resources:
       AlarmActions: [!Ref AlertTopic]
       OKActions: [!Ref AlertTopic]
 
-  # 1GB 인스턴스라 평소에도 100~170MB 다 (2026-12 최근 7일 최저 약 103MB) — 15분 평균으로 본다
+  # 1GB 인스턴스라 평소에도 100~170MB 다 (2026-12 최근 7일 최저 약 103MB). 평소 값으로 울리지 않게 64MB, 15분 평균으로 본다
   RdsFreeableMemoryAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: dudoong-prod-rds-freeable-memory
-      AlarmDescription: RDS 여유 메모리 100MB 미만 15분 (평균)
+      AlarmDescription: RDS 여유 메모리 64MB 미만 15분 (평균)
       Namespace: AWS/RDS
       MetricName: FreeableMemory
       Dimensions:
@@ -356,7 +358,7 @@ Resources:
       Statistic: Average
       Period: 300
       EvaluationPeriods: 3
-      Threshold: 104857600
+      Threshold: 67108864
       ComparisonOperator: LessThanThreshold
       TreatMissingData: missing
       AlarmActions: [!Ref AlertTopic]
@@ -439,12 +441,12 @@ Resources:
               "title": "RDS 여유 메모리·디스크 (바이트)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Minimum", "period": 300,
               "metrics": [["AWS/RDS", "FreeableMemory", "DBInstanceIdentifier", "${DbInstanceId}", {"label": "여유 메모리"}],
                 ["AWS/RDS", "FreeStorageSpace", "DBInstanceIdentifier", "${DbInstanceId}", {"label": "남은 디스크", "yAxis": "right"}]],
-              "annotations": {"horizontal": [{"value": 104857600, "label": "메모리 알람 100MB"}]}}}
+              "annotations": {"horizontal": [{"value": 67108864, "label": "메모리 알람 64MB"}]}}}
           ]
         }
 
   # ---------- Logs Insights 저장 쿼리 (콘솔 → Logs Insights → 저장된 쿼리 → dudoong 폴더) ----------
-  # nginx 접근 로그는 JSON 이라 필드(status·uri·rt·trace …)를 바로 쓴다. 백엔드 로그는 텍스트 "[시각] [traceId] [LEVEL] ..."
+  # nginx 접근 로그는 JSON 이라 필드(status·uri·rt·trace …)를 바로 쓴다. 백엔드 로그는 텍스트 "[..] [traceId] [LEVEL] ..." (Backend #970 뒤 "[날짜 시각] [스레드] [traceId] [u:userId] [LEVEL] ...")
   Query5xxList:
     Type: AWS::Logs::QueryDefinition
     Properties:
@@ -461,7 +463,7 @@ Resources:
     Properties:
       Name: dudoong/trace 로 묶어 보기
       LogGroupNames: [!Ref LogGroupName]
-      # TRACE_ID 를 찾는 값으로 바꾼다 (nginx "trace" 필드 = 백엔드 로그 두 번째 [..] = 응답 헤더 X-Trace-Id = Slack 500 알림의 Trace ID)
+      # TRACE_ID 를 찾는 값으로 바꾼다 (nginx "trace" 필드 = 백엔드 로그의 traceId 칸 = 응답 헤더 X-Trace-Id = Slack 500 알림의 Trace ID)
       QueryString: |
         fields @timestamp, @logStream, @message
         | filter @message like "TRACE_ID"
