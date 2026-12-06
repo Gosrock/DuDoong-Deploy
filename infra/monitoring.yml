@@ -1,0 +1,523 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  두둥 운영 관측성 (Deploy #127): 운영 알림 SNS, 로그 메트릭 필터(nginx 5xx·502/504·지연, 백엔드 ERROR·Hikari),
+  EC2·RDS 알람, 대시보드 dudoong-prod, Logs Insights 저장 쿼리. 서울 리전 전용.
+
+# 배포 (관리자 프로필, 서울 리전) — 변경 세트를 먼저 보고 실행한다. 런북: infra/MONITORING-RUNBOOK.md
+#   aws cloudformation deploy --stack-name dudoong-monitoring --template-file infra/monitoring.yml \
+#     --region ap-northeast-2 --profile dudoong-infra-admin --no-execute-changeset
+# 인스턴스 ID·알림 메일은 SSM(/dudoong/infra/*)에서 읽는다. 퍼블릭 리포라 실제 값은 여기 적지 않는다.
+# 로그 그룹 dudoong-prod 는 CloudFormation 밖에서 만든 것이라 이 스택이 가져오지 않는다(보관 기간은 런북의 명령으로).
+# nginx 메트릭은 접근 로그 JSON 형식(nginx 1.9.9+, nginx/nginx.conf log_format trace)을 읽는다.
+
+Parameters:
+  InstanceId:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /dudoong/infra/prod-instance-id
+    Description: 운영 EC2 인스턴스 ID
+  DbInstanceId:
+    Type: String
+    Default: dudoong
+    Description: 운영 RDS 인스턴스 식별자
+  AlertEmail:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /dudoong/infra/alert-email
+    Description: 운영 알림 받을 이메일 (배치 알림과 같은 SSM 값)
+  LogGroupName:
+    Type: String
+    Default: dudoong-prod
+    Description: 운영 compose 의 awslogs-group (스트림 nginx·backend·front·admin·internal-admin)
+
+Resources:
+  # ---------- 알림 ----------
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: dudoong-ops-alert
+      DisplayName: DuDoong Ops
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # ---------- 로그 메트릭 필터 (네임스페이스 DuDoong/Prod, 차원 없음) ----------
+  # 필터는 로그 그룹 전체에 걸린다. JSON 필터는 JSON 줄(nginx 접근 로그)에만 맞고, nginx 오류 로그·앱 로그 같은 텍스트 줄은 건너뛴다.
+  # 카운트형은 DefaultValue 0 — 로그는 오는데 맞는 줄이 없으면 0 을 남겨 그래프·비율이 끊기지 않는다.
+  # 헬스 체크(/api/v1/examples/health, Route53 이 30초마다 여러 곳에서 부른다)는 요청 수·5xx·지연에서 뺀다 — 밤 시간대 비율이 희석되지 않게.
+  # 502/504 는 헬스 체크도 센다(백엔드가 죽으면 헬스 체크부터 502 가 난다).
+  Nginx5xxFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      FilterName: dudoong-prod-nginx-5xx
+      LogGroupName: !Ref LogGroupName
+      FilterPattern: '{ $.status >= 500 && $.uri != "/api/v1/examples/health" }'
+      MetricTransformations:
+        - MetricNamespace: DuDoong/Prod
+          MetricName: Nginx5xx
+          MetricValue: "1"
+          DefaultValue: 0
+          Unit: Count
+
+  Nginx502504Filter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      FilterName: dudoong-prod-nginx-502-504
+      LogGroupName: !Ref LogGroupName
+      FilterPattern: '{ $.status = 502 || $.status = 504 }'
+      MetricTransformations:
+        - MetricNamespace: DuDoong/Prod
+          MetricName: Nginx502_504
+          MetricValue: "1"
+          DefaultValue: 0
+          Unit: Count
+
+  NginxRequestsFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      FilterName: dudoong-prod-nginx-requests
+      LogGroupName: !Ref LogGroupName
+      FilterPattern: '{ $.status > 0 && $.uri != "/api/v1/examples/health" }'
+      MetricTransformations:
+        - MetricNamespace: DuDoong/Prod
+          MetricName: NginxRequests
+          MetricValue: "1"
+          DefaultValue: 0
+          Unit: Count
+
+  # 지연은 API(/api/*)만 본다 — 정적 파일은 너무 빨라 p95 를 가리고, 101(웹소켓 업그레이드)은 연결 시간이라 뺀다.
+  # DefaultValue 를 두지 않는다 (0 이 섞이면 백분위가 틀어진다)
+  NginxLatencyFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      FilterName: dudoong-prod-nginx-api-latency
+      LogGroupName: !Ref LogGroupName
+      FilterPattern: '{ $.uri = "/api/*" && $.uri != "/api/v1/examples/health" && $.status != 101 }'
+      MetricTransformations:
+        - MetricNamespace: DuDoong/Prod
+          MetricName: NginxLatency
+          MetricValue: $.rt
+          Unit: Seconds
+
+  # 백엔드 로그 패턴 (Backend DuDoong-Api application.yml logging.pattern.console) — 어느 쪽이든 레벨 칸이 "[%-5level]" 라 ERROR 는 "[ERROR]":
+  #   지금(2.5.16)   "[HH:mm:ss.SSS] [traceId] [LEVEL] logger - msg"
+  #   Backend #970 뒤 "[yyyy-MM-dd HH:mm:ss.SSS] [스레드] [traceId] [u:userId] [LEVEL] logger - msg"
+  # 운영은 ROOT WARN 이라 INFO 는 안 남는다. 스택 트레이스 줄에는 "[ERROR]" 가 없어 오류 한 건이 한 번만 센다
+  BackendErrorFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      FilterName: dudoong-prod-backend-error
+      LogGroupName: !Ref LogGroupName
+      FilterPattern: '"[ERROR]"'
+      MetricTransformations:
+        - MetricNamespace: DuDoong/Prod
+          MetricName: BackendError
+          MetricValue: "1"
+          DefaultValue: 0
+          Unit: Count
+
+  # 커넥션 풀이 바닥나면 HikariPool 이 "Connection is not available, request timed out after ...ms" 로 실패한다
+  HikariTimeoutFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      FilterName: dudoong-prod-hikari-timeout
+      LogGroupName: !Ref LogGroupName
+      FilterPattern: '"Connection is not available"'
+      MetricTransformations:
+        - MetricNamespace: DuDoong/Prod
+          MetricName: HikariTimeout
+          MetricValue: "1"
+          DefaultValue: 0
+          Unit: Count
+
+  # ---------- 알람: 로그 지표 (카운트형은 데이터 없음 = 정상) ----------
+  Nginx5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    DependsOn: Nginx5xxFilter
+    Properties:
+      AlarmName: dudoong-prod-nginx-5xx
+      AlarmDescription: nginx 5xx 응답이 5분 동안 10건 이상 (헬스 체크 제외). Logs Insights 저장 쿼리 "dudoong/5xx 목록"
+      Namespace: DuDoong/Prod
+      MetricName: Nginx5xx
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 10
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  Nginx502504Alarm:
+    Type: AWS::CloudWatch::Alarm
+    DependsOn: Nginx502504Filter
+    Properties:
+      AlarmName: dudoong-prod-nginx-502-504
+      AlarmDescription: nginx 502/504 가 1분에 5건 이상 — 백엔드·프론트 컨테이너가 죽었거나 응답이 막힘
+      Namespace: DuDoong/Prod
+      MetricName: Nginx502_504
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  # 1분 p95 가 5분 연속 2초 초과. 요청이 없는 분은 정상으로 본다 (밤 시간대 한두 건으로 울리지 않게)
+  ApiLatencyP95Alarm:
+    Type: AWS::CloudWatch::Alarm
+    DependsOn: NginxLatencyFilter
+    Properties:
+      AlarmName: dudoong-prod-api-latency-p95
+      AlarmDescription: API 응답 시간 p95 가 5분 연속 2초 초과. Logs Insights 저장 쿼리 "dudoong/느린 API"
+      Namespace: DuDoong/Prod
+      MetricName: NginxLatency
+      ExtendedStatistic: p95
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 5
+      Threshold: 2
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  BackendErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    DependsOn: BackendErrorFilter
+    Properties:
+      AlarmName: dudoong-prod-backend-error
+      AlarmDescription: 백엔드 ERROR 로그가 5분 동안 5건 이상. 저장 쿼리 "dudoong/trace 로 묶어 보기" 로 원인 추적
+      Namespace: DuDoong/Prod
+      MetricName: BackendError
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  HikariTimeoutAlarm:
+    Type: AWS::CloudWatch::Alarm
+    DependsOn: HikariTimeoutFilter
+    Properties:
+      AlarmName: dudoong-prod-hikari-timeout
+      AlarmDescription: DB 커넥션 풀 고갈 (Connection is not available) — 1건이라도. RDS DatabaseConnections·느린 쿼리 확인
+      Namespace: DuDoong/Prod
+      MetricName: HikariTimeout
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      # 1건만으로 울리는 알람이라 복구(OK) 메일은 보내지 않는다 — 울렸다 꺼졌다 하며 메일이 쌓이지 않게
+
+  # ---------- 알람: EC2 (지표가 빠지면 = 인스턴스 정지 등 → 이전 상태 유지) ----------
+  # 하드웨어·호스트 문제 → 다른 호스트로 자동 복구 (EBS·EIP·인스턴스 ID 그대로)
+  Ec2SystemCheckAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: dudoong-prod-ec2-system-check
+      AlarmDescription: 운영 EC2 시스템 상태 확인 실패 2분 — 자동 복구(recover) 실행
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed_System
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref InstanceId
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: missing
+      AlarmActions:
+        - !Sub arn:aws:automate:${AWS::Region}:ec2:recover
+        - !Ref AlertTopic
+      OKActions: [!Ref AlertTopic]
+
+  # OS 가 멈춤(메모리 고갈·커널) → 재부팅. compose 는 restart 정책으로 다시 뜬다
+  Ec2InstanceCheckAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: dudoong-prod-ec2-instance-check
+      AlarmDescription: 운영 EC2 인스턴스 상태 확인 실패 3분 — 자동 재부팅(reboot) 실행
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed_Instance
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref InstanceId
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: missing
+      AlarmActions:
+        - !Sub arn:aws:automate:${AWS::Region}:ec2:reboot
+        - !Ref AlertTopic
+      OKActions: [!Ref AlertTopic]
+
+  Ec2CpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: dudoong-prod-ec2-cpu
+      AlarmDescription: 운영 EC2 CPU 평균 60% 초과 15분 (t4g.small 기준선 20% — 오래가면 크레딧 초과 과금)
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref InstanceId
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 60
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: missing
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  # unlimited 모드: 크레딧이 바닥난 뒤 쓴 CPU 는 추가 과금된다
+  Ec2SurplusCreditsChargedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: dudoong-prod-ec2-surplus-credits-charged
+      AlarmDescription: 운영 EC2 CPU 크레딧 초과분이 과금되기 시작함 (CPUSurplusCreditsCharged > 0)
+      Namespace: AWS/EC2
+      MetricName: CPUSurplusCreditsCharged
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref InstanceId
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  # ---------- 알람: RDS (db.t4g.micro, max_connections 60) ----------
+  # 평소 19~30개 (운영 풀 20 + 스테이징 5 + 배치 5). 60 에 닿으면 새 연결이 거절된다
+  RdsConnectionsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: dudoong-prod-rds-connections
+      AlarmDescription: RDS 커넥션 45개 초과 (max_connections 60)
+      Namespace: AWS/RDS
+      MetricName: DatabaseConnections
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !Ref DbInstanceId
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 45
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: missing
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  RdsCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: dudoong-prod-rds-cpu
+      AlarmDescription: RDS CPU 평균 80% 초과 10분
+      Namespace: AWS/RDS
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !Ref DbInstanceId
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: missing
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  # 1GB 인스턴스라 평소에도 100~170MB 다 (2026-12 최근 7일 최저 약 103MB). 평소 값으로 울리지 않게 64MB, 15분 평균으로 본다
+  RdsFreeableMemoryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: dudoong-prod-rds-freeable-memory
+      AlarmDescription: RDS 여유 메모리 64MB 미만 15분 (평균)
+      Namespace: AWS/RDS
+      MetricName: FreeableMemory
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !Ref DbInstanceId
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 67108864
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: missing
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  RdsFreeStorageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: dudoong-prod-rds-free-storage
+      AlarmDescription: RDS 남은 디스크 3GB 미만
+      Namespace: AWS/RDS
+      MetricName: FreeStorageSpace
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !Ref DbInstanceId
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 3221225472
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: missing
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  # ---------- 대시보드 ----------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: dudoong-prod
+      DashboardBody: !Sub |
+        {
+          "start": "-PT6H",
+          "widgets": [
+            {"type": "metric", "x": 0, "y": 0, "width": 8, "height": 6, "properties": {
+              "title": "요청 수 (분당, 헬스 체크 제외)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+              "metrics": [["DuDoong/Prod", "NginxRequests", {"label": "요청"}]]}},
+            {"type": "metric", "x": 8, "y": 0, "width": 8, "height": 6, "properties": {
+              "title": "5xx 수·비율", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+              "metrics": [
+                ["DuDoong/Prod", "Nginx5xx", {"id": "m1", "label": "5xx (5분 합)"}],
+                ["DuDoong/Prod", "NginxRequests", {"id": "m2", "visible": false}],
+                ["DuDoong/Prod", "Nginx502_504", {"id": "m3", "label": "502/504 (헬스 체크 포함)"}],
+                [{"expression": "IF(m2 > 0, 100 * m1 / m2, 0)", "id": "e1", "label": "5xx 비율 (%)", "yAxis": "right"}]],
+              "yAxis": {"left": {"min": 0}, "right": {"min": 0, "label": "%"}}}},
+            {"type": "metric", "x": 16, "y": 0, "width": 8, "height": 6, "properties": {
+              "title": "API 응답 시간 (초)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+              "metrics": [
+                ["DuDoong/Prod", "NginxLatency", {"stat": "p50", "label": "p50"}],
+                ["DuDoong/Prod", "NginxLatency", {"stat": "p95", "label": "p95"}],
+                ["DuDoong/Prod", "NginxLatency", {"stat": "p99", "label": "p99"}]],
+              "annotations": {"horizontal": [{"value": 2, "label": "p95 알람 2초"}]},
+              "yAxis": {"left": {"min": 0}}}},
+            {"type": "metric", "x": 0, "y": 6, "width": 8, "height": 6, "properties": {
+              "title": "백엔드 ERROR · Hikari 타임아웃 (5분 합)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+              "metrics": [
+                ["DuDoong/Prod", "BackendError", {"label": "ERROR 로그"}],
+                ["DuDoong/Prod", "HikariTimeout", {"label": "커넥션 풀 고갈"}]],
+              "yAxis": {"left": {"min": 0}}}},
+            {"type": "metric", "x": 8, "y": 6, "width": 8, "height": 6, "properties": {
+              "title": "EC2 CPU (%)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 300,
+              "metrics": [["AWS/EC2", "CPUUtilization", "InstanceId", "${InstanceId}", {"label": "CPU 평균"}],
+                ["AWS/EC2", "CPUUtilization", "InstanceId", "${InstanceId}", {"stat": "Maximum", "label": "CPU 최대"}]],
+              "annotations": {"horizontal": [{"value": 20, "label": "기준선 20%"}]},
+              "yAxis": {"left": {"min": 0, "max": 100}}}},
+            {"type": "metric", "x": 16, "y": 6, "width": 8, "height": 6, "properties": {
+              "title": "EC2 CPU 크레딧", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 300,
+              "metrics": [["AWS/EC2", "CPUCreditBalance", "InstanceId", "${InstanceId}", {"label": "잔여 크레딧"}],
+                ["AWS/EC2", "CPUSurplusCreditBalance", "InstanceId", "${InstanceId}", {"label": "초과 사용 크레딧", "yAxis": "right"}],
+                ["AWS/EC2", "CPUSurplusCreditsCharged", "InstanceId", "${InstanceId}", {"label": "과금된 초과 크레딧", "yAxis": "right"}]]}},
+            {"type": "metric", "x": 0, "y": 12, "width": 8, "height": 6, "properties": {
+              "title": "RDS 커넥션", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+              "metrics": [["AWS/RDS", "DatabaseConnections", "DBInstanceIdentifier", "${DbInstanceId}", {"label": "커넥션"}]],
+              "annotations": {"horizontal": [{"value": 45, "label": "알람 45"}, {"value": 60, "label": "max_connections 60"}]},
+              "yAxis": {"left": {"min": 0}}}},
+            {"type": "metric", "x": 8, "y": 12, "width": 8, "height": 6, "properties": {
+              "title": "RDS CPU (%)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 300,
+              "metrics": [["AWS/RDS", "CPUUtilization", "DBInstanceIdentifier", "${DbInstanceId}", {"label": "CPU"}]],
+              "yAxis": {"left": {"min": 0, "max": 100}}}},
+            {"type": "metric", "x": 16, "y": 12, "width": 8, "height": 6, "properties": {
+              "title": "RDS 여유 메모리·디스크 (바이트)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Minimum", "period": 300,
+              "metrics": [["AWS/RDS", "FreeableMemory", "DBInstanceIdentifier", "${DbInstanceId}", {"label": "여유 메모리"}],
+                ["AWS/RDS", "FreeStorageSpace", "DBInstanceIdentifier", "${DbInstanceId}", {"label": "남은 디스크", "yAxis": "right"}]],
+              "annotations": {"horizontal": [{"value": 67108864, "label": "메모리 알람 64MB"}]}}}
+          ]
+        }
+
+  # ---------- Logs Insights 저장 쿼리 (콘솔 → Logs Insights → 저장된 쿼리 → dudoong 폴더) ----------
+  # nginx 접근 로그는 JSON 이라 필드(status·uri·rt·trace …)를 바로 쓴다. 백엔드 로그는 텍스트 "[..] [traceId] [LEVEL] ..." (Backend #970 뒤 "[날짜 시각] [스레드] [traceId] [u:userId] [LEVEL] ...")
+  Query5xxList:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: dudoong/5xx 목록
+      LogGroupNames: [!Ref LogGroupName]
+      QueryString: |
+        fields @timestamp, status, method, uri, rt, urt, ust, ip, trace
+        | filter @logStream = "nginx" and status >= 500
+        | sort @timestamp desc
+        | limit 200
+
+  QueryByTrace:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: dudoong/trace 로 묶어 보기
+      LogGroupNames: [!Ref LogGroupName]
+      # TRACE_ID 를 찾는 값으로 바꾼다 (nginx "trace" 필드 = 백엔드 로그의 traceId 칸 = 응답 헤더 X-Trace-Id = Slack 500 알림의 Trace ID)
+      QueryString: |
+        fields @timestamp, @logStream, @message
+        | filter @message like "TRACE_ID"
+        | sort @timestamp asc
+        | limit 500
+
+  QueryOrderToTrace:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: dudoong/주문 uuid 로 trace 찾기
+      LogGroupNames: [!Ref LogGroupName]
+      # ORDER_UUID 를 바꾼다. 나온 trace 값을 "trace 로 묶어 보기" 에 넣으면 그 요청의 백엔드 로그까지 본다
+      QueryString: |
+        fields @timestamp, method, uri, status, rt, ip, trace
+        | filter @logStream = "nginx" and uri like "ORDER_UUID"
+        | sort @timestamp desc
+        | limit 100
+
+  QueryTopErrorApis:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: dudoong/오류 많은 API
+      LogGroupNames: [!Ref LogGroupName]
+      QueryString: |
+        filter @logStream = "nginx" and status >= 400 and uri like /^\/(api|internal-api)\//
+        | stats count() as errors by status, method, uri
+        | sort errors desc
+        | limit 30
+
+  QuerySlowApis:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: dudoong/느린 API
+      LogGroupNames: [!Ref LogGroupName]
+      QueryString: |
+        filter @logStream = "nginx" and uri like /^\/api\// and uri != "/api/v1/examples/health" and status != 101
+        | stats count() as n, avg(rt) as avg_s, pct(rt, 95) as p95_s, max(rt) as max_s by method, uri
+        | filter n >= 5
+        | sort p95_s desc
+        | limit 20
+
+  QuerySlowRequests:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: dudoong/느린 요청
+      LogGroupNames: [!Ref LogGroupName]
+      QueryString: |
+        fields @timestamp, rt, urt, status, method, uri, trace
+        | filter @logStream = "nginx" and rt >= 1 and status != 101
+        | sort rt desc
+        | limit 50
+
+Outputs:
+  AlertTopicArn:
+    Value: !Ref AlertTopic
+  DashboardUrl:
+    Value: !Sub https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/dudoong-prod
