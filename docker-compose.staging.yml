@@ -27,6 +27,8 @@ services:
         awslogs-group: "dudoong-staging"
         awslogs-region: "ap-northeast-2"
         awslogs-stream: "backend"
+        mode: "non-blocking"
+        max-buffer-size: "4m"
   front:
     restart: unless-stopped
     # v2 프론트 (Deploy #92). 운영은 컷오버 전까지 v1(dudoong-ticket)
@@ -52,6 +54,8 @@ services:
         awslogs-group: "dudoong-staging"
         awslogs-region: "ap-northeast-2"
         awslogs-stream: "front"
+        mode: "non-blocking"
+        max-buffer-size: "4m"
   admin:
     restart: unless-stopped
     image: "${ECR_REGISTRY:?}/dudoong-admin:dev"
@@ -59,6 +63,14 @@ services:
     network_mode: "host"
     environment:
       - TZ=Asia/Seoul
+    logging:
+      driver: awslogs
+      options:
+        awslogs-group: "dudoong-staging"
+        awslogs-region: "ap-northeast-2"
+        awslogs-stream: "admin"
+        mode: "non-blocking"
+        max-buffer-size: "4m"
   internal-admin:
     restart: unless-stopped
     image: "${ECR_REGISTRY:?}/dudoong-internal-admin:0.9.2"
@@ -86,6 +98,8 @@ services:
         awslogs-group: "dudoong-staging"
         awslogs-region: "ap-northeast-2"
         awslogs-stream: "nginx"
+        mode: "non-blocking"
+        max-buffer-size: "4m"
 
 volumes:
   redis-data:
