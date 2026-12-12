@@ -22,6 +22,21 @@ sh "$DIR/docker-install.sh"
 sh "$DIR/scripts/fetch-env.sh" "$NAME"
 sh "$DIR/scripts/tls-cert.sh" "$NAME"
 
+# 스테이징: 부팅 때 DNS 를 자기 퍼블릭 IP 로 맞추는 유닛을 깔고 enable (Deploy #146, 멱등).
+# 바뀌었을 때만 한 번 실행해 권한·동작을 확인한다. 실패해도 배포는 계속한다 (Staging Power start 가 DNS 를 맞춘다)
+if [ "$NAME" = staging ]; then
+  UNIT=/etc/systemd/system/dudoong-staging-dns.service
+  if ! sudo cmp -s "$DIR/scripts/dudoong-staging-dns.service" "$UNIT"; then
+    sudo install -m 644 "$DIR/scripts/dudoong-staging-dns.service" "$UNIT"
+    sudo systemctl daemon-reload
+    sudo systemctl enable dudoong-staging-dns.service
+    echo "== 부팅 DNS 갱신 유닛 설치 — 한 번 실행"
+    sudo systemctl restart dudoong-staging-dns.service \
+      || { echo "부팅 DNS 갱신 실패 (배포는 계속):"; sudo journalctl -u dudoong-staging-dns -n 5 --no-pager -o cat; }
+  fi
+  sudo systemctl is-enabled --quiet dudoong-staging-dns.service || sudo systemctl enable dudoong-staging-dns.service
+fi
+
 # 운영 이미지는 ECR 비공개 저장소에서 받는다 (Deploy #59). compose 의 ${ECR_REGISTRY} 로 넘긴다
 REGISTRY=$(sh "$DIR/scripts/ecr-login.sh")
 

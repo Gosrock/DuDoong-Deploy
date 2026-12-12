@@ -81,6 +81,38 @@ Resources:
               "Null":
                 route53:ChangeResourceRecordSetsNormalizedRecordNames: "false"
 
+          # 스테이징 부팅 시 DNS 자가 갱신 (Deploy #146, scripts/staging-dns.sh). 고정 IP 없이 켤 때마다 바뀌는 IP 로
+          # 스테이징 이름 2개의 A 레코드 UPSERT 만. 같은 역할을 쓰는 운영 서버에서는 못 쓰게 스테이징 인스턴스 요청만 허용
+          # (반영 대기 GetChange 는 위 FindZoneAndWaitChange 가 준다)
+          - Sid: StagingServerOwnARecords
+            Effect: Allow
+            Action: route53:ChangeResourceRecordSets
+            Resource: !Sub arn:aws:route53:::hostedzone/${HostedZoneId}
+            Condition:
+              ArnEquals:
+                ec2:SourceInstanceArn: !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/${StagingInstanceId}
+              NumericGreaterThanEquals:
+                ec2:RoleDelivery: "2.0"
+              ForAllValues:StringEquals:
+                route53:ChangeResourceRecordSetsNormalizedRecordNames:
+                  - staging.dudoong.com
+                  - staging-internal-admin.dudoong.com
+                route53:ChangeResourceRecordSetsRecordTypes: A
+                route53:ChangeResourceRecordSetsActions: UPSERT
+              # ForAllValues 는 값이 비면 참이 되므로 값이 꼭 있게 한다
+              "Null":
+                route53:ChangeResourceRecordSetsNormalizedRecordNames: "false"
+          # 스크립트가 호스티드 존 ID 를 SSM 에서 읽는다 (스테이징 서버만)
+          - Sid: StagingServerReadsZoneId
+            Effect: Allow
+            Action: ssm:GetParameter
+            Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/dudoong/infra/hosted-zone-id
+            Condition:
+              ArnEquals:
+                ec2:SourceInstanceArn: !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/${StagingInstanceId}
+              NumericGreaterThanEquals:
+                ec2:RoleDelivery: "2.0"
+
 Outputs:
   PolicyArn:
     Value: !Ref TlsCertPolicy

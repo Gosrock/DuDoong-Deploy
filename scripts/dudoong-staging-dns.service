@@ -1,0 +1,15 @@
+# 스테이징 부팅 시 DNS 자가 갱신 (Deploy #146). remote-deploy.sh 가 /etc/systemd/system 에 깔고 enable 한다
+[Unit]
+Description=DuDoong staging DNS A records -> this server's public IP
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=600
+ExecStart=/bin/sh /home/ubuntu/srv/ubuntu/scripts/staging-dns.sh
+
+[Install]
+WantedBy=multi-user.target
