@@ -1,0 +1,14 @@
+{
+  "Name": "dudoong-asset-common-short",
+  "Comment": "asset.dudoong.com common/: 같은 키로 자주 바뀌므로 짧게 (Deploy #145)",
+  "MinTTL": 0,
+  "DefaultTTL": 3600,
+  "MaxTTL": 86400,
+  "ParametersInCacheKeyAndForwardedToOrigin": {
+    "EnableAcceptEncodingGzip": true,
+    "EnableAcceptEncodingBrotli": true,
+    "HeadersConfig": { "HeaderBehavior": "none" },
+    "CookiesConfig": { "CookieBehavior": "none" },
+    "QueryStringsConfig": { "QueryStringBehavior": "none" }
+  }
+}

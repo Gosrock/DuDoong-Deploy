@@ -1,0 +1,14 @@
+{
+  "Name": "dudoong-asset-images-1y",
+  "Comment": "asset.dudoong.com 이미지: 1년, 헤더·쿠키·쿼리 제외 (Deploy #145)",
+  "MinTTL": 1,
+  "DefaultTTL": 31536000,
+  "MaxTTL": 31536000,
+  "ParametersInCacheKeyAndForwardedToOrigin": {
+    "EnableAcceptEncodingGzip": true,
+    "EnableAcceptEncodingBrotli": true,
+    "HeadersConfig": { "HeaderBehavior": "none" },
+    "CookiesConfig": { "CookieBehavior": "none" },
+    "QueryStringsConfig": { "QueryStringBehavior": "none" }
+  }
+}

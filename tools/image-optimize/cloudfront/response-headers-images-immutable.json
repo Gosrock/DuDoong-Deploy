@@ -1,0 +1,18 @@
+{
+  "Name": "dudoong-asset-images-immutable",
+  "Comment": "Cache-Control 1년 immutable + CORS * (캐시 키에 Origin 이 없어도 항상 ACAO 를 붙임)",
+  "CorsConfig": {
+    "AccessControlAllowOrigins": { "Quantity": 1, "Items": ["*"] },
+    "AccessControlAllowHeaders": { "Quantity": 1, "Items": ["*"] },
+    "AccessControlAllowMethods": { "Quantity": 3, "Items": ["GET", "HEAD", "OPTIONS"] },
+    "AccessControlAllowCredentials": false,
+    "AccessControlMaxAgeSec": 86400,
+    "OriginOverride": true
+  },
+  "CustomHeadersConfig": {
+    "Quantity": 1,
+    "Items": [
+      { "Header": "Cache-Control", "Value": "public, max-age=31536000, immutable", "Override": true }
+    ]
+  }
+}
