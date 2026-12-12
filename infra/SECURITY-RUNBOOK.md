@@ -54,7 +54,7 @@ compose 가 `water0641/dudoong-nginx:1.8.0` 을 쓴다. 머지하기 전에 PR �
 
 ## 하지 않기로 한 것
 - Redis 비밀번호: 환경변수 추가 부담 대비 효과가 작아 적용하지 않는다(2026-10-10 결정). Redis 는 host 네트워크지만 보안 그룹이 6379 를 외부에 열지 않는다.
-- `/internal-api` 접근 IP 제한: 운영자 접속 환경이 고정되어 있지 않아 적용하지 않는다(2026-10-10 결정). 운영 어드민 보호는 어드민 전용 토큰 분리(Backend #763)로 보강한다.
+- ~~`/internal-api` 접근 IP 제한: 운영자 접속 환경이 고정되어 있지 않아 적용하지 않는다(2026-10-10 결정).~~ → 2026-12-12 결정을 바꿔 적용한다. 허용 목록을 DB 로 관리해 재배포 없이 바꾸고, 비상 IP 로 잠김을 막는다 (아래 "내부 어드민 등록 IP 제한", DEC-043)
 
 ---
 
@@ -92,3 +92,51 @@ filter @logStream = "nginx" and @message like /geo_block=1/
 ### 되돌리기
 
 compose 의 nginx 이미지를 `1.9.2` 로 되돌려 배포한다.
+
+---
+
+## 내부 어드민 등록 IP 제한 (Deploy #131, Backend #979, DEC-043)
+
+**내부 어드민만** 등록한 IP 로 제한한다: `internal-admin.dudoong.com`·`staging-internal-admin.dudoong.com` 도메인 전체, `dudoong.com` 의 `/internal-admin/`·`/internal-api`. 호스트 관리자(`/admin/`)·`/api`·티켓 사이트는 대상이 아니다(해외 차단만).
+
+- 허용 목록은 **백엔드 DB `admin_ip_allowlist`** 에 있다. 내부 어드민 화면(Admin-Front #61)에서 SUPER_ADMIN 이 등록·삭제한다. 재배포 없이 바로 반영된다
+- nginx 는 `auth_request` 로 요청마다 백엔드 `GET /internal-api/v1/admin-ip-allowlist/check` 에 물어본다(`nginx/admin_ip_acl.conf`, `site.conf` 의 `/__admin_ip_check`). 허용 204 → 통과, 거부 403 → 안내 화면(현재 IP 표시), 백엔드 장애 → 500(닫힘)
+- 백엔드도 `/internal-api/**` 를 같은 목록으로 한 번 더 막는다 (nginx 를 거치지 않는 경우 대비)
+- 해외 차단(#58)이 먼저 걸린다 — 해외 IP 는 등록돼 있어도 `allow-extra.conf` 예외가 없으면 막힌다
+- 서버 안·사설 대역(localhost, VPC)은 항상 허용 — 헬스체크
+- 접근 로그에 `ip_acl=204/403/500` 으로 남는다 (대상이 아닌 요청은 `-`)
+
+### 설정값 (SSM `/dudoong/env/prod`·`/dudoong/env/staging`)
+
+| 이름 | 뜻 |
+|---|---|
+| `ADMIN_IP_ACL_ENABLED` | `true` 면 차단, `false` 면 판정만 로그에 남기고 통과(확인 엔드포인트도 항상 204) |
+| `ADMIN_IP_ACL_EMERGENCY_IPS` | 비상 IP (쉼표 구분, CIDR 가능). DB 와 상관없이 항상 허용. **실제 값은 SSM 에만 둔다(퍼블릭 리포)** |
+
+### 켜는 순서
+
+1. 백엔드 배포 (`ADMIN_IP_ACL_ENABLED=false`, 비상 IP 넣은 상태)
+2. 내부 어드민 화면에서 운영진 IP 등록 ("지금 내 IP 추가")
+3. nginx 이미지 배포 — 꺼진 상태라 확인 엔드포인트가 204 를 주므로 아무것도 막히지 않는다
+4. 로그에서 판정 확인 후 `ADMIN_IP_ACL_ENABLED=true` 로 바꿔 백엔드 재배포. 스테이징 먼저
+
+### 잠겼을 때 (IP 가 바뀌었거나 목록에서 빠짐)
+
+AWS 콘솔·CLI 는 이 제한과 무관하다.
+
+1. 지금 IP 확인: `curl -4 https://checkip.amazonaws.com`
+2. SSM 파라미터의 `ADMIN_IP_ACL_EMERGENCY_IPS` 를 새 IP 로 고친다 (값 전체가 `.env` 하나라 다른 줄은 건드리지 않는다)
+3. 백엔드를 재배포(같은 태그)해 `.env` 를 다시 받게 한다 → 접속해서 DB 목록을 고친다
+4. 급하면 `ADMIN_IP_ACL_ENABLED=false` 로 바꿔 재배포하면 전부 통과된다
+
+### 거부 건수 보기 (CloudWatch Logs Insights, 그룹 `dudoong-prod`)
+
+```
+filter @logStream = "nginx" and @message like /ip_acl=403/
+| parse @message /^(?<ip>\S+) .*"(?<method>\S+) (?<path>\S+) /
+| stats count() by ip | sort count() desc | limit 20
+```
+
+### 되돌리기
+
+compose 의 nginx 이미지를 이 변경 전 태그로 되돌려 배포한다 (백엔드 필터는 `ADMIN_IP_ACL_ENABLED=false` 로 끈다).
