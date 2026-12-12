@@ -2,6 +2,8 @@ name: Staging Power
 # 스테이징 서버 켜기·끄기·상태 확인 (WorkBook EP09). 평소에는 꺼 두고 필요할 때만 켠다.
 # - 켜기: 서버를 켜고 Deployment 와 같은 단계(staging-deploy.yml)로 main 최신 버전을 배포·헬스체크한다
 #         (Deployment 는 스테이징이 꺼져 있으면 건너뛰므로, 꺼져 있던 동안의 변경도 켤 때 반영된다)
+#         고정 IP(EIP)를 반납해 켤 때마다 퍼블릭 IP 가 바뀐다 → 켠 뒤 스테이징 도메인 A 레코드를 새 IP 로 고친다 (Deploy #146)
+#         이미 켜져 있어도 start 를 돌리면 DNS 를 지금 IP 로 다시 맞추고 배포한다
 # - 끄기: 매일 02:00(KST) 자동 종료와 같은 동작을 지금 바로 한다
 # 역할은 배포와 같은 dudoong-github-staging-deploy (스테이징 인스턴스 한 대만 켜고 끌 수 있다)
 on:
@@ -49,6 +51,24 @@ jobs:
               [ "$s" = stopping ] && aws ec2 wait instance-stopped --instance-ids "$INSTANCE_ID"
               aws ec2 start-instances --instance-ids "$INSTANCE_ID" > /dev/null
               aws ec2 wait instance-running --instance-ids "$INSTANCE_ID"
+
+              # 새 퍼블릭 IP 로 스테이징 도메인 A 레코드 갱신 (Deploy #146). 권한은 이 두 이름의 A 레코드 UPSERT 만
+              ip=""
+              for _ in $(seq 1 12); do
+                ip=$(aws ec2 describe-instances --instance-ids "$INSTANCE_ID" --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
+                [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && break
+                ip=""; sleep 5
+              done
+              [ -n "$ip" ] || { echo "::error::퍼블릭 IP 가 없다 — 서브넷·네트워크 인터페이스의 퍼블릭 IP 자동 할당 확인"; exit 1; }
+              echo "::add-mask::$ip"
+              ZONE_ID=$(aws ssm get-parameter --name /dudoong/infra/hosted-zone-id --query Parameter.Value --output text)
+              echo "::add-mask::$ZONE_ID"
+              batch=$(jq -n --arg ip "$ip" '{Comment:"Staging Power start", Changes:[
+                "staging.dudoong.com.", "staging-internal-admin.dudoong.com." | {Action:"UPSERT",
+                  ResourceRecordSet:{Name:., Type:"A", TTL:60, ResourceRecords:[{Value:$ip}]}}]}')
+              change=$(aws route53 change-resource-record-sets --hosted-zone-id "$ZONE_ID" --change-batch "$batch" --query ChangeInfo.Id --output text)
+              aws route53 wait resource-record-sets-changed --id "$change"
+              echo "DNS 갱신 완료(INSYNC): staging·staging-internal-admin → 새 퍼블릭 IP (TTL 60초)"
               echo "서버 켜짐 → 이어서 최신 버전 배포 (deploy job)"
               ;;
             stop)
