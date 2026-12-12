@@ -2,6 +2,7 @@ AWSTemplateFormatVersion: "2010-09-09"
 Description: >
   DuDoong-Deploy GitHub Actions용 AWS 역할 (WorkBook EP09 2단계).
   deploy.yml 스테이징 job이 스테이징 EC2를 조회하고, 꺼져 있으면 켤 수만 있다.
+  Staging Power 켜기는 스테이징 도메인 A 레코드 2개만 고칠 수 있다 (Deploy #146).
 
 # 배포 (1회, 관리자 계정 — CloudShell). 먼저 infra/bootstrap-ssm.sh 로 /dudoong/infra/* 를 등록해 둔다:
 #   aws cloudformation deploy --stack-name dudoong-github-deploy-role \
@@ -28,6 +29,10 @@ Parameters:
   ProdInstanceId:
     Type: AWS::SSM::Parameter::Value<String>
     Default: /dudoong/infra/prod-instance-id
+  HostedZoneId:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /dudoong/infra/hosted-zone-id
+    Description: dudoong.com 호스티드 존 (Staging Power 가 스테이징 A 레코드를 고친다 — Deploy #146)
   ProdGitHubEnvironment:
     Type: String
     Default: DuDoong-Production
@@ -87,10 +92,32 @@ Resources:
                   - ec2:StartInstances
                   - ec2:StopInstances
                 Resource: !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/${StagingInstanceId}
-              # 워크플로가 스테이징 인스턴스 ID 를 SSM 에서 읽는다
+              # 워크플로가 스테이징 인스턴스 ID·호스티드 존 ID 를 SSM 에서 읽는다
               - Effect: Allow
                 Action: ssm:GetParameter
-                Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/dudoong/infra/staging-instance-id
+                Resource:
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/dudoong/infra/staging-instance-id
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/dudoong/infra/hosted-zone-id
+              # Staging Power 켜기: 고정 IP 없이 켤 때마다 바뀌는 퍼블릭 IP 로 스테이징 도메인 A 레코드만 UPSERT (Deploy #146)
+              - Sid: StagingDnsARecords
+                Effect: Allow
+                Action: route53:ChangeResourceRecordSets
+                Resource: !Sub arn:aws:route53:::hostedzone/${HostedZoneId}
+                Condition:
+                  ForAllValues:StringEquals:
+                    route53:ChangeResourceRecordSetsNormalizedRecordNames:
+                      - staging.dudoong.com
+                      - staging-internal-admin.dudoong.com
+                    route53:ChangeResourceRecordSetsRecordTypes: A
+                    route53:ChangeResourceRecordSetsActions: UPSERT
+                  # ForAllValues 는 값이 비면 참이 되므로 값이 꼭 있게 한다
+                  "Null":
+                    route53:ChangeResourceRecordSetsNormalizedRecordNames: "false"
+              # 변경이 반영(INSYNC)될 때까지 기다린다 (변경 ID 는 미리 알 수 없다)
+              - Sid: StagingDnsWaitChange
+                Effect: Allow
+                Action: route53:GetChange
+                Resource: arn:aws:route53:::change/*
               # 배포: SSH 대신 SSM Run Command (Deploy #50). 스테이징 인스턴스 한 대에 셸 스크립트 문서로만
               - Effect: Allow
                 Action: ssm:SendCommand
