@@ -50,6 +50,42 @@ mozjpeg 대신 Pillow(libjpeg-turbo) optimize+progressive 를 쓴다.
 
 변환 뒤에는 CloudFront(asset.dudoong.com) 무효화를 걸어야 새 본문이 나간다.
 
+## 자동 축소 Lambda — 새로 올라오는 이미지
+
+일괄 변환 뒤에 올라오는 이미지는 Lambda `dudoong-image-optimize`(스택 `dudoong-image-optimize`, 템플릿 `infra/image-optimize.yml`)가 올라오자마자 같은 규칙으로 줄인다. 변환 함수는 `optimize.py` 의 `convert()` 를 그대로 묶어 쓴다.
+
+| 항목 | 내용 |
+|---|---|
+| 트리거 | `dudoong` 버킷 `s3:ObjectCreated:*`, 접두어 `production/`·`staging/` (버킷 알림, 스택 밖) |
+| 무한 루프 방지 | HeadObject 에 `dd-optimized` 가 있으면 끝. 자기 PutObject·검증기(#1006)의 CopyObject 로 다시 불려도 여기서 멈춘다 |
+| 경쟁 | 이벤트 ETag ≠ 지금 ETag 면 끝(새 업로드는 자기 이벤트로 처리). 내려받기·백업 복사·덮어쓰기 모두 읽은 ETag 조건(`IfMatch`/`CopySourceIfMatch`). 그 사이 바뀌거나 지워졌으면 덮어쓰지 않는다(`skip-raced`) |
+| 백업 | 덮어쓰기 직전에 `dudoong-image-originals` 로 복사(GLACIER_IR). 이미 있으면 덮어쓰지 않고, 같은 원본이 아니면 변환하지 않는다(`skip-backup-mismatch`). 복사 실패는 예외 → 덮어쓰지 않음 |
+| 건너뜀 | 0.6MB 이하·가로 1600px 이하, 30MB 초과, JPEG·PNG 가 아님(GIF·WebP·HEIC), 움직이는 이미지, 못 읽음, 1.2억 픽셀 초과(픽셀 폭탄), 변환본이 원본 이상 |
+| 메타데이터 | `optimize.py` 와 같이 사용자 메타 유지 + `dd-optimized=1`, `public-read`. Content-Type 은 결과 형식, Cache-Control·Content-Disposition 등은 유지 |
+| 덮어쓴 뒤 | CloudFront 그 경로 무효화 (`DistributionId` 파라미터) |
+| 자원 | arm64, Python 3.12, 메모리 2048MB, 타임아웃 120초, 예약 동시성 5, 비동기 재시도 2번, 로그 30일 |
+| 실패 | 예외는 Lambda `Errors` → 알람 `dudoong-image-optimize-errors`(1시간 1건 이상, 알림 대상 없음) |
+
+결과는 로그에 한 줄 JSON(`result` 값은 위 `optimize.py` 와 같고, 더해서 `skip-format`·`skip-stale`·`skip-raced`·`skip-gone`·`skip-too-large`·`skip-backup-mismatch`)으로 남는다.
+
+```bash
+# 빌드(Pillow arm64 휠) → 코드 zip 을 dudoong-image-originals/_lambda/ 에 올림 → 스택 배포 → 버킷 알림 합치기
+AWS_PROFILE=dudoong-infra-admin DISTRIBUTION_ID=<asset 배포 ID> PY=.venv/bin/python bash tools/image-optimize/lambda/deploy.sh
+# 시험: 알림을 시험 접두어에만 붙여 배포한 뒤 그 접두어에 올려 본다
+PREFIXES=tmp-optimize-test/ ... bash tools/image-optimize/lambda/deploy.sh
+# 버킷 알림 보기·떼기 (다른 알림은 건드리지 않는다)
+.venv/bin/python tools/image-optimize/lambda/bucket_notify.py show
+.venv/bin/python tools/image-optimize/lambda/bucket_notify.py remove --prefix tmp-optimize-test/
+# 결과 보기
+aws logs tail /aws/lambda/dudoong-image-optimize --since 1h --format short | grep '{'
+```
+
+- 버킷 알림 설정을 바꾼 뒤 실제로 이벤트가 오기까지 2~3분 걸린다. 그 사이 올라온 이미지는 `optimize.py --prefix production/` 로 처리한다
+- 멈추기: `bucket_notify.py remove` (알림만 뗀다). 스택을 지우기 전에도 먼저 알림을 뗀다
+- 백엔드 검증기(#1006)는 업로드 키를 새 키로 복사(메타데이터 포함)하고 원본 키를 지운다. 두 경우가 있다
+  - 복사가 먼저: 원본 키 처리는 `skip-raced` 로 끝나고, 새 키가 따로 줄여지며 새 키로 백업된다
+  - 축소가 먼저: 새 키는 `dd-optimized` 가 붙은 채 복사돼 `skip-already`. **원본 백업은 지워진 업로드 키 이름으로만 남는다.** 같은 폴더(`production/event/{id}/`)의 백업 중 그 무렵 것을 찾아 복원한다
+
 ## 되돌리기
 
 ```bash
