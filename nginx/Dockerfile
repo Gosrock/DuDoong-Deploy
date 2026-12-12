@@ -1,4 +1,4 @@
-FROM nginx:1.30.5
+FROM nginx:1.30.9
 COPY ./nginx.conf /etc/nginx/nginx.conf
 COPY ./proxy_headers.conf /etc/nginx/proxy_headers.conf
 COPY ./site.conf /etc/nginx/site.conf
