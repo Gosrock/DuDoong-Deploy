@@ -12,7 +12,7 @@ services:
       - redis-data:/data
   backend:
     restart: unless-stopped
-    image: "${ECR_REGISTRY:?}/dudoong-api:2.5.18"
+    image: "${ECR_REGISTRY:?}/dudoong-api:2.5.19"
     container_name: backend
     env_file:
       - .env
@@ -61,7 +61,7 @@ services:
       - TZ=Asia/Seoul
   internal-admin:
     restart: unless-stopped
-    image: "${ECR_REGISTRY:?}/dudoong-internal-admin:0.9.2"
+    image: "${ECR_REGISTRY:?}/dudoong-internal-admin:0.9.3"
     container_name: internal-admin
     network_mode: "host"
     environment:
@@ -74,7 +74,7 @@ services:
       - admin
       - internal-admin
     restart: always
-    image: "${ECR_REGISTRY:?}/dudoong-nginx:1.9.8"
+    image: "${ECR_REGISTRY:?}/dudoong-nginx:1.9.10"
     # HTTPS 인증서 (scripts/tls-cert.sh 가 배포 때·매일 갱신, Deploy #37)
     volumes:
       - /home/ubuntu/tls/certs:/etc/nginx/certs:ro
