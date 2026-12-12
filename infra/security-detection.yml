@@ -1,0 +1,569 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  두둥 보안 탐지 (Deploy #136, WorkBook EP15): 보안 알림 SNS dudoong-security-alert, GuardDuty(서울),
+  CloudTrail 관리 이벤트 기반 EventBridge 알림, 앱 개인정보 접근 감사 로그 지표 필터·알람. 서울 리전 전용.
+
+# 배포 (관리자 프로필, 서울) — 변경 세트를 먼저 보고 실행한다. 런북: infra/SECURITY-RUNBOOK.md "보안 탐지 (EP15)"
+#   aws cloudformation deploy --stack-name dudoong-security-detection --template-file infra/security-detection.yml \
+#     --region ap-northeast-2 --profile dudoong-infra-admin --no-execute-changeset
+# 알림 메일은 SSM(/dudoong/infra/alert-email)에서 읽는다. 퍼블릭 리포라 실제 값은 여기 적지 않는다.
+# 스택 밖에 두는 것 (런북의 CLI 명령으로): CloudTrail 트레일 dudoong-trail(S3 데이터 이벤트), RDS 감사 로그 옵션 그룹, 로그 보관 기간.
+# IAM 변경·콘솔 로그인 이벤트는 us-east-1 에 들어온다 → infra/security-detection-us-east-1.yml 이 서울 기본 버스로 넘겨 주고 여기 규칙이 받는다.
+# #128 모니터링 스택(dudoong-ops-alert)과 독립이다. 서로 참조하지 않는다.
+
+Parameters:
+  AlertEmail:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /dudoong/infra/alert-email
+    Description: 보안 알림 받을 이메일
+  AppLogGroupName:
+    Type: String
+    Default: dudoong-prod
+    Description: 운영 compose 의 awslogs-group (backend 스트림에 [AUDIT] 줄이 남는다)
+  PrivacyHourlyThreshold:
+    Type: Number
+    Default: 600
+    Description: 개인정보 접근(모든 유형) 1시간 합계 알람 기준. 2026-12 첫 주 시간당 최대 269건
+  PrivacyNightHourlyThreshold:
+    Type: Number
+    Default: 150
+    Description: 심야(KST 00~06시) 1시간 합계 알람 기준. 2026-12 첫 주 심야 하루 평균 약 110건(6시간 합)
+  PrivacyExportThreshold:
+    Type: Number
+    Default: 1
+    Description: 엑셀 반출 5분 합계 알람 기준 (1 = 반출마다 알림)
+
+Resources:
+  # ---------- 알림 ----------
+  SecurityAlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: dudoong-security-alert
+      DisplayName: DuDoong Security
+
+  SecurityAlertEmail:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref SecurityAlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # 토픽 정책을 직접 두면 기본 정책을 대체한다 → 계정 주체·EventBridge·CloudWatch 알람을 모두 적는다
+  SecurityAlertTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref SecurityAlertTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AccountOwner
+            Effect: Allow
+            Principal:
+              AWS: !Sub arn:aws:iam::${AWS::AccountId}:root
+            Action:
+              - sns:Publish
+              - sns:Subscribe
+              - sns:GetTopicAttributes
+              - sns:ListSubscriptionsByTopic
+            Resource: !Ref SecurityAlertTopic
+          - Sid: EventBridgePublish
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref SecurityAlertTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+          - Sid: CloudWatchAlarmPublish
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref SecurityAlertTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  # ---------- GuardDuty (서울) ----------
+  # 기본 탐지(CloudTrail 관리 이벤트·VPC 흐름 로그·DNS 로그)는 항상 켜진다. 추가 보호는 S3·RDS 로그인만.
+  # RDS 로그인 보호는 RDS for MySQL 8.4.8 이상 지원 (운영 8.4.11). 처음 켜면 30일 무료 체험, 학습 기간 최대 2주
+  Detector:
+    Type: AWS::GuardDuty::Detector
+    Properties:
+      Enable: true
+      FindingPublishingFrequency: FIFTEEN_MINUTES
+      Features:
+        - Name: S3_DATA_EVENTS
+          Status: ENABLED
+        - Name: RDS_LOGIN_EVENTS
+          Status: ENABLED
+        - Name: EKS_AUDIT_LOGS
+          Status: DISABLED
+        - Name: EBS_MALWARE_PROTECTION
+          Status: DISABLED
+        - Name: RUNTIME_MONITORING
+          Status: DISABLED
+        - Name: LAMBDA_NETWORK_LOGS
+          Status: DISABLED
+
+  # 심각도 4 이상(중간·높음·치명). 같은 결과가 반복되면 FindingPublishingFrequency(15분)마다 다시 온다
+  GuardDutyFindingRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: dudoong-sec-guardduty-finding
+      Description: GuardDuty 결과 심각도 4 이상 → 보안 알림
+      EventPattern:
+        source: [aws.guardduty]
+        detail-type: [GuardDuty Finding]
+        detail:
+          severity: [{ numeric: [">=", 4] }]
+      Targets:
+        - Id: sns
+          Arn: !Ref SecurityAlertTopic
+          InputTransformer:
+            InputPathsMap:
+              type: $.detail.type
+              severity: $.detail.severity
+              title: $.detail.title
+              resource: $.detail.resource.resourceType
+              region: $.detail.region
+              id: $.detail.id
+              time: $.detail.updatedAt
+            InputTemplate: |
+              "[두둥 보안] GuardDuty 결과"
+              "유형: <type>"
+              "심각도: <severity> (4~6.9 중간, 7~8.9 높음, 9 이상 치명)"
+              "내용: <title>"
+              "리소스: <resource>"
+              "리전: <region> / 시각(UTC): <time>"
+              "콘솔: https://<region>.console.aws.amazon.com/guardduty/home?region=<region>#/findings?macros=current&fId=<id>"
+              "대응: infra/SECURITY-RUNBOOK.md 보안 탐지(EP15) → GuardDuty"
+
+  # ---------- CloudTrail 관리 이벤트 → EventBridge ----------
+  # 메일 형식은 규칙마다 같다(제목 줄만 다름). 이벤트 ID 로 CloudTrail 이벤트 기록에서 원문(요청 값)을 본다
+
+  # 루트 로그인(성공·실패) + 모든 콘솔 로그인 실패. 전역 엔드포인트 로그인은 us-east-1 에 기록 → us-east-1 스택이 넘겨 준다
+  ConsoleLoginRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: dudoong-sec-console-login
+      Description: 루트 콘솔 로그인 또는 콘솔 로그인 실패
+      EventPattern:
+        detail-type: [AWS Console Sign In via CloudTrail]
+        detail:
+          eventName: [ConsoleLogin]
+          $or:
+            - userIdentity:
+                type: [Root]
+            - responseElements:
+                ConsoleLogin: [Failure]
+      Targets:
+        - Id: sns
+          Arn: !Ref SecurityAlertTopic
+          InputTransformer:
+            InputPathsMap:
+              who: $.detail.userIdentity.arn
+              type: $.detail.userIdentity.type
+              result: $.detail.responseElements.ConsoleLogin
+              mfa: $.detail.additionalEventData.MFAUsed
+              ip: $.detail.sourceIPAddress
+              agent: $.detail.userAgent
+              region: $.detail.awsRegion
+              time: $.detail.eventTime
+              eid: $.detail.eventID
+            InputTemplate: |
+              "[두둥 보안] 콘솔 로그인 (루트 또는 실패)"
+              "주체: <who> (<type>)"
+              "결과: <result> / MFA: <mfa>"
+              "IP: <ip>"
+              "브라우저: <agent>"
+              "리전: <region> / 시각(UTC): <time>"
+              "이벤트 ID: <eid> (CloudTrail → 이벤트 기록, 리전 <region>)"
+
+  # IAM 은 전역 서비스라 이벤트가 us-east-1 에만 온다 → us-east-1 스택이 넘겨 준다.
+  # 스택 배포(CloudFormation 이 역할·정책을 만들고 바꿈)에도 울린다 — 런북 참고
+  IamChangeRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: dudoong-sec-iam-change
+      Description: IAM 사용자·액세스 키·정책·신뢰 정책·MFA 변경
+      EventPattern:
+        source: [aws.iam]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventName:
+            - CreateUser
+            - DeleteUser
+            - CreateLoginProfile
+            - UpdateLoginProfile
+            - CreateAccessKey
+            - UpdateAccessKey
+            - DeleteAccessKey
+            - AddUserToGroup
+            - AttachUserPolicy
+            - DetachUserPolicy
+            - PutUserPolicy
+            - DeleteUserPolicy
+            - AttachGroupPolicy
+            - PutGroupPolicy
+            - AttachRolePolicy
+            - DetachRolePolicy
+            - PutRolePolicy
+            - DeleteRolePolicy
+            - UpdateAssumeRolePolicy
+            - CreatePolicyVersion
+            - SetDefaultPolicyVersion
+            - DeactivateMFADevice
+            - DeleteVirtualMFADevice
+            - CreateOpenIDConnectProvider
+            - UpdateOpenIDConnectProviderThumbprint
+      Targets:
+        - Id: sns
+          Arn: !Ref SecurityAlertTopic
+          InputTransformer:
+            InputPathsMap:
+              event: $.detail.eventName
+              who: $.detail.userIdentity.arn
+              ip: $.detail.sourceIPAddress
+              agent: $.detail.userAgent
+              err: $.detail.errorCode
+              region: $.detail.awsRegion
+              time: $.detail.eventTime
+              eid: $.detail.eventID
+            InputTemplate: |
+              "[두둥 보안] IAM 변경: <event>"
+              "주체: <who>"
+              "IP: <ip> / 도구: <agent>"
+              "오류(실패한 시도면 값이 있음): <err>"
+              "리전: <region> / 시각(UTC): <time>"
+              "이벤트 ID: <eid> (CloudTrail → 이벤트 기록, 리전 <region>)"
+
+  SecurityGroupIngressRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: dudoong-sec-sg-ingress
+      Description: 보안 그룹 인바운드 규칙 추가·삭제·수정
+      EventPattern:
+        source: [aws.ec2]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventName:
+            - AuthorizeSecurityGroupIngress
+            - RevokeSecurityGroupIngress
+            - ModifySecurityGroupRules
+      Targets:
+        - Id: sns
+          Arn: !Ref SecurityAlertTopic
+          InputTransformer:
+            InputPathsMap:
+              event: $.detail.eventName
+              sg: $.detail.requestParameters.groupId
+              who: $.detail.userIdentity.arn
+              ip: $.detail.sourceIPAddress
+              err: $.detail.errorCode
+              region: $.detail.awsRegion
+              time: $.detail.eventTime
+              eid: $.detail.eventID
+            InputTemplate: |
+              "[두둥 보안] 보안 그룹 인바운드 변경: <event>"
+              "보안 그룹: <sg> (ModifySecurityGroupRules 는 이벤트 원문에서 확인)"
+              "주체: <who> / IP: <ip>"
+              "오류(실패한 시도면 값이 있음): <err>"
+              "리전: <region> / 시각(UTC): <time>"
+              "이벤트 ID: <eid> (CloudTrail → 이벤트 기록, 리전 <region>)"
+
+  # SSM /dudoong/env/* 읽기 (앱 .env 통째 — DB 비밀번호·JWT 키 등). 읽기 전용 이벤트라
+  # 규칙 상태를 ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS 로 둬야 들어온다 (트레일이 읽기 이벤트도 기록 중이어야 함).
+  # 정상 주체(역할)는 뺀다: 서버 인스턴스 역할 ec2-docker-log-write-iam(배포 때 자기 .env, server-env-access.yml),
+  # 배치 작업 실행 역할 dudoong-batch-execution(ECS 가 /dudoong/env/batch, batch.yml),
+  # 배치 배포 역할 dudoong-github-batch(GitHub Actions, github-batch-role.yml).
+  # IAM 사용자(사람)·그 밖의 역할이 읽으면 알린다. 이름은 ARN 으로 줄 수도 있어 wildcard 로 맞춘다.
+  # GetParametersByPath 는 상위 경로(/, /dudoong)를 재귀로 읽어도 env 가 딸려 오므로 함께 본다.
+  SsmEnvReadRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: dudoong-sec-ssm-env-read
+      Description: SSM /dudoong/env/* 를 서버·배치 역할이 아닌 주체가 읽음
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
+      EventPattern:
+        source: [aws.ssm]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventName: [GetParameter, GetParameters, GetParametersByPath, GetParameterHistory]
+          userIdentity:
+            $or:
+              - type: [{ anything-but: AssumedRole }]
+              - sessionContext:
+                  sessionIssuer:
+                    userName:
+                      - anything-but:
+                          - ec2-docker-log-write-iam
+                          - dudoong-batch-execution
+                          - dudoong-github-batch
+          requestParameters:
+            $or:
+              - name: [{ wildcard: "*/dudoong/env/*" }]
+              - names: [{ wildcard: "*/dudoong/env/*" }]
+              - path: ["/", "/dudoong", "/dudoong/", { prefix: /dudoong/env }]
+      Targets:
+        - Id: sns
+          Arn: !Ref SecurityAlertTopic
+          InputTransformer:
+            InputPathsMap:
+              event: $.detail.eventName
+              who: $.detail.userIdentity.arn
+              ip: $.detail.sourceIPAddress
+              agent: $.detail.userAgent
+              err: $.detail.errorCode
+              region: $.detail.awsRegion
+              time: $.detail.eventTime
+              eid: $.detail.eventID
+            InputTemplate: |
+              "[두둥 보안] SSM 앱 설정(/dudoong/env/*) 읽기: <event>"
+              "주체: <who> (서버·배치 역할이 아님)"
+              "IP: <ip> / 도구: <agent>"
+              "오류(실패한 시도면 값이 있음): <err>"
+              "리전: <region> / 시각(UTC): <time>"
+              "이벤트 ID: <eid> (CloudTrail → 이벤트 기록, 리전 <region>)"
+
+  RdsSnapshotRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: dudoong-sec-rds-snapshot
+      Description: RDS 스냅샷 공유·S3 내보내기·복사
+      EventPattern:
+        source: [aws.rds]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventName:
+            - ModifyDBSnapshotAttribute
+            - ModifyDBClusterSnapshotAttribute
+            - StartExportTask
+            - CopyDBSnapshot
+            - CopyDBClusterSnapshot
+      Targets:
+        - Id: sns
+          Arn: !Ref SecurityAlertTopic
+          InputTransformer:
+            InputPathsMap:
+              event: $.detail.eventName
+              who: $.detail.userIdentity.arn
+              ip: $.detail.sourceIPAddress
+              err: $.detail.errorCode
+              region: $.detail.awsRegion
+              time: $.detail.eventTime
+              eid: $.detail.eventID
+            InputTemplate: |
+              "[두둥 보안] RDS 스냅샷 공유·내보내기·복사: <event>"
+              "주체: <who> / IP: <ip>"
+              "오류(실패한 시도면 값이 있음): <err>"
+              "리전: <region> / 시각(UTC): <time>"
+              "이벤트 ID: <eid> (CloudTrail → 이벤트 기록, 리전 <region>)"
+
+  S3PolicyRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: dudoong-sec-s3-policy
+      Description: S3 버킷 정책·ACL·퍼블릭 액세스 차단 변경
+      EventPattern:
+        source: [aws.s3]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventName:
+            - PutBucketPolicy
+            - DeleteBucketPolicy
+            - PutBucketAcl
+            - PutBucketPublicAccessBlock
+            - DeleteBucketPublicAccessBlock
+            - PutAccountPublicAccessBlock
+            - DeleteAccountPublicAccessBlock
+      Targets:
+        - Id: sns
+          Arn: !Ref SecurityAlertTopic
+          InputTransformer:
+            InputPathsMap:
+              event: $.detail.eventName
+              bucket: $.detail.requestParameters.bucketName
+              who: $.detail.userIdentity.arn
+              ip: $.detail.sourceIPAddress
+              err: $.detail.errorCode
+              region: $.detail.awsRegion
+              time: $.detail.eventTime
+              eid: $.detail.eventID
+            InputTemplate: |
+              "[두둥 보안] S3 정책·퍼블릭 차단 변경: <event>"
+              "버킷: <bucket> (계정 단위 변경이면 비어 있음)"
+              "주체: <who> / IP: <ip>"
+              "오류(실패한 시도면 값이 있음): <err>"
+              "리전: <region> / 시각(UTC): <time>"
+              "이벤트 ID: <eid> (CloudTrail → 이벤트 기록, 리전 <region>)"
+
+  # 트레일 설정 변경(이벤트 선택기 포함)도 본다 — 런북의 S3 데이터 이벤트 추가(PutEventSelectors) 때 한 번 울린다
+  CloudTrailTamperRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: dudoong-sec-cloudtrail-tamper
+      Description: CloudTrail 기록 중지·트레일 삭제·설정 변경
+      EventPattern:
+        source: [aws.cloudtrail]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventName: [StopLogging, DeleteTrail, UpdateTrail, PutEventSelectors]
+      Targets:
+        - Id: sns
+          Arn: !Ref SecurityAlertTopic
+          InputTransformer:
+            InputPathsMap:
+              event: $.detail.eventName
+              who: $.detail.userIdentity.arn
+              ip: $.detail.sourceIPAddress
+              err: $.detail.errorCode
+              region: $.detail.awsRegion
+              time: $.detail.eventTime
+              eid: $.detail.eventID
+            InputTemplate: |
+              "[두둥 보안] CloudTrail 중지·삭제·변경: <event>"
+              "주체: <who> / IP: <ip>"
+              "오류(실패한 시도면 값이 있음): <err>"
+              "리전: <region> / 시각(UTC): <time>"
+              "이벤트 ID: <eid> (CloudTrail → 이벤트 기록, 리전 <region>)"
+              "바로 확인: aws cloudtrail get-trail-status --name dudoong-trail (IsLogging true 인지)"
+
+  # 탐지기 삭제, 끄기(UpdateDetector enable=false), 결과 자동 보관 필터 생성·수정(결과를 숨길 수 있음)
+  GuardDutyTamperRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: dudoong-sec-guardduty-tamper
+      Description: GuardDuty 탐지기 삭제·끄기·억제 필터 변경
+      EventPattern:
+        source: [aws.guardduty]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          $or:
+            - eventName: [DeleteDetector, CreateFilter, UpdateFilter]
+            - eventName: [UpdateDetector]
+              requestParameters:
+                enable: [false]
+      Targets:
+        - Id: sns
+          Arn: !Ref SecurityAlertTopic
+          InputTransformer:
+            InputPathsMap:
+              event: $.detail.eventName
+              who: $.detail.userIdentity.arn
+              ip: $.detail.sourceIPAddress
+              err: $.detail.errorCode
+              region: $.detail.awsRegion
+              time: $.detail.eventTime
+              eid: $.detail.eventID
+            InputTemplate: |
+              "[두둥 보안] GuardDuty 끄기·억제 필터 변경: <event>"
+              "주체: <who> / IP: <ip>"
+              "오류(실패한 시도면 값이 있음): <err>"
+              "리전: <region> / 시각(UTC): <time>"
+              "이벤트 ID: <eid> (CloudTrail → 이벤트 기록, 리전 <region>)"
+
+  # ---------- 앱 감사 로그 (개인정보 접근) ----------
+  # 백엔드 PrivacyAccessAspect(로거 AUDIT.PrivacyAccess, 운영에서도 INFO) 한 줄 예:
+  #   [10:56:15.171] [<traceId>] [INFO ] AUDIT.PrivacyAccess - [AUDIT] PRIVACY type=LIST action=OrderAdminController.getEventOrders
+  #   actor=<userId> actorType=HOST path=/api/v1/events/<id>/orders target={...} count=10 ip=<ip> result=SUCCESS errorCode=null
+  # type 은 LIST·DETAIL·EXPORT·PROCESS. 차원 없는 지표만 둔다 — 사람(actor)별 지표는 사람 수만큼 커스텀 지표 요금이 붙고
+  # 알람이 "아무 사람이나 넘으면"을 표현하지 못한다. 사람별 확인은 런북의 Logs Insights 쿼리로 한다.
+  PrivacyAccessFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      FilterName: dudoong-sec-privacy-access
+      LogGroupName: !Ref AppLogGroupName
+      FilterPattern: '"[AUDIT] PRIVACY type="'
+      MetricTransformations:
+        - MetricNamespace: DuDoong/Security
+          MetricName: PrivacyAccess
+          MetricValue: "1"
+          DefaultValue: 0
+          Unit: Count
+
+  PrivacyExportFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      FilterName: dudoong-sec-privacy-export
+      LogGroupName: !Ref AppLogGroupName
+      FilterPattern: '"[AUDIT] PRIVACY type=EXPORT"'
+      MetricTransformations:
+        - MetricNamespace: DuDoong/Security
+          MetricName: PrivacyExport
+          MetricValue: "1"
+          DefaultValue: 0
+          Unit: Count
+
+  # 자리만 — 백엔드 #993 이 로거 AUDIT.Security 로 로그인·401(위조 토큰)·403 을 남기면 형식을 확인하고 채운다.
+  # 예상: FilterPattern '"[AUDIT] SECURITY" "<종류>"' → DuDoong/Security SecurityAuthFail 등. test-metric-filter 로 실제 줄을 대조한 뒤 추가
+  # SecurityEventFilter:
+  #   Type: AWS::Logs::MetricFilter
+  #   Properties:
+  #     FilterName: dudoong-sec-auth-anomaly
+  #     LogGroupName: !Ref AppLogGroupName
+  #     FilterPattern: (형식 확정 후)
+  #     MetricTransformations: [...]
+
+  # 반출 알람은 ALARM 으로 바뀔 때 한 번만 메일이 간다 — 5분 안에 여러 번 반출해도 1통, 반출이 없는 5분이 지나면 OK 로 돌아온다(메일 없음)
+  PrivacyExportAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: dudoong-sec-privacy-export
+      AlarmDescription: "[두둥 보안] 개인정보 엑셀 반출 발생 — 런북 보안 탐지(EP15) → 앱 감사 로그 쿼리로 누가 어느 공연을 반출했는지 확인"
+      Namespace: DuDoong/Security
+      MetricName: PrivacyExport
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref PrivacyExportThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref SecurityAlertTopic]
+
+  PrivacySurgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: dudoong-sec-privacy-surge
+      AlarmDescription: !Sub "[두둥 보안] 개인정보 접근 1시간 ${PrivacyHourlyThreshold}건 이상 — 런북 쿼리로 사람별 건수 확인"
+      Namespace: DuDoong/Security
+      MetricName: PrivacyAccess
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: !Ref PrivacyHourlyThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref SecurityAlertTopic]
+
+  # 심야 = KST 00~06시 = UTC 15~21시. 지표 수학 HOUR() 는 UTC 시각을 돌려준다. 그 밖의 시간은 0 으로 만든다
+  PrivacyNightAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: dudoong-sec-privacy-night
+      AlarmDescription: !Sub "[두둥 보안] 심야(KST 00~06시) 개인정보 접근 1시간 ${PrivacyNightHourlyThreshold}건 이상 — 런북 쿼리로 사람별 건수 확인"
+      Metrics:
+        - Id: m1
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: DuDoong/Security
+              MetricName: PrivacyAccess
+            Period: 3600
+            Stat: Sum
+        - Id: night
+          Label: 심야 개인정보 접근 (KST 00~06)
+          Expression: IF(HOUR(m1) >= 15 AND HOUR(m1) < 21, m1, 0)
+          ReturnData: true
+      EvaluationPeriods: 1
+      Threshold: !Ref PrivacyNightHourlyThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref SecurityAlertTopic]
+
+Outputs:
+  SecurityAlertTopicArn:
+    Value: !Ref SecurityAlertTopic
+  DetectorId:
+    Value: !Ref Detector

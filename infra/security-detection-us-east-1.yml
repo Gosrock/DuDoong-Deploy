@@ -1,0 +1,68 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  두둥 보안 탐지 us-east-1 전달 (Deploy #136, WorkBook EP15): IAM 변경·콘솔 로그인 이벤트는 us-east-1 에 기록되므로
+  여기서 받아 서울 기본 이벤트 버스로 넘긴다. 메일 형식·수신은 서울 스택(infra/security-detection.yml)이 맡는다.
+
+# 배포 (관리자 프로필, us-east-1). 서울 스택을 먼저 배포한다(받는 규칙이 없으면 넘어간 이벤트는 버려진다). 런북: infra/SECURITY-RUNBOOK.md
+#   aws cloudformation deploy --stack-name dudoong-security-detection-us-east-1 \
+#     --template-file infra/security-detection-us-east-1.yml --region us-east-1 \
+#     --profile dudoong-infra-admin --capabilities CAPABILITY_NAMED_IAM --no-execute-changeset
+
+Parameters:
+  TargetRegion:
+    Type: String
+    Default: ap-northeast-2
+    Description: 이벤트를 받을 리전 (서울 스택이 있는 곳)
+
+Rules:
+  UsEast1Only:
+    Assertions:
+      - Assert: !Equals [!Ref "AWS::Region", us-east-1]
+        AssertDescription: IAM·전역 콘솔 로그인 이벤트는 us-east-1 에 들어온다 — --region us-east-1 로 배포
+
+Resources:
+  ForwardRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: dudoong-sec-event-forward
+      # IAM 설명은 라틴 문자만 허용 (한글 불가)
+      Description: Forward us-east-1 security events (IAM, console sign-in) to the Seoul default event bus
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: put-events-target-bus
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: events:PutEvents
+                Resource: !Sub arn:aws:events:${TargetRegion}:${AWS::AccountId}:event-bus/default
+
+  # IAM 쓰기 이벤트 전부 + 콘솔 로그인. 어떤 것을 알릴지는 서울 규칙(dudoong-sec-iam-change·dudoong-sec-console-login)이 고른다
+  ForwardRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: dudoong-sec-forward-to-seoul
+      Description: IAM 변경·콘솔 로그인 이벤트를 서울 기본 버스로 전달
+      EventPattern:
+        $or:
+          - source: [aws.iam]
+            detail-type: [AWS API Call via CloudTrail]
+          - source: [aws.signin]
+            detail-type: [AWS Console Sign In via CloudTrail]
+      Targets:
+        - Id: seoul-default-bus
+          Arn: !Sub arn:aws:events:${TargetRegion}:${AWS::AccountId}:event-bus/default
+          RoleArn: !GetAtt ForwardRole.Arn
+
+Outputs:
+  ForwardRuleArn:
+    Value: !GetAtt ForwardRule.Arn
