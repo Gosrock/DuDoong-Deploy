@@ -1,8 +1,12 @@
 # 5단계 설정안: asset.dudoong.com CloudFront 캐시 (Deploy #145)
 
-**4단계 확인을 끝낸 뒤에만 적용한다.** `immutable` 로 1년 캐시된 응답은 브라우저에서 되돌릴 수 없다.
+**2026-12-12 적용 완료.** (4단계 확인 뒤 적용했다. `immutable` 로 1년 캐시된 응답은 브라우저에서 되돌릴 수 없다.)
 
-## 지금 설정 (2026-12-12)
+- 정책 이름: 캐시 `dudoong-asset-images-1y`·`dudoong-asset-common-short`, 응답 헤더 `dudoong-asset-images-immutable`·`dudoong-asset-common-short`
+- 확인: `production/` 이미지 `cache-control: public, max-age=31536000, immutable`, Origin 있으면 `access-control-allow-origin: *`(캐시 Hit 에서도), `common/` `max-age=3600`, `/favicon.ico` 204 그대로, 프리플라이트 200
+- AWS CLI 2.2.x 에는 `create-response-headers-policy` 가 없다 → boto3 로 만들었다
+
+## 적용 전 설정 (2026-12-12)
 
 - 기본 동작: 옛 방식 `ForwardedValues`, TTL 최소 0 / 기본 86400 / 최대 31536000
 - 캐시 키에 `Origin`, `Access-Control-Request-Method`, `Access-Control-Request-Headers` 헤더가 들어 있다. 같은 이미지가 출처별로 따로 캐시된다
