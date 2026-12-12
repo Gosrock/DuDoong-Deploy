@@ -1,0 +1,18 @@
+{
+  "Name": "dudoong-asset-common-short",
+  "Comment": "common/: Cache-Control 1시간 + CORS *",
+  "CorsConfig": {
+    "AccessControlAllowOrigins": { "Quantity": 1, "Items": ["*"] },
+    "AccessControlAllowHeaders": { "Quantity": 1, "Items": ["*"] },
+    "AccessControlAllowMethods": { "Quantity": 3, "Items": ["GET", "HEAD", "OPTIONS"] },
+    "AccessControlAllowCredentials": false,
+    "AccessControlMaxAgeSec": 86400,
+    "OriginOverride": true
+  },
+  "CustomHeadersConfig": {
+    "Quantity": 1,
+    "Items": [
+      { "Header": "Cache-Control", "Value": "public, max-age=3600", "Override": true }
+    ]
+  }
+}

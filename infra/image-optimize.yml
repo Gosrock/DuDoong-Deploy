@@ -1,0 +1,145 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  두둥 업로드 이미지 자동 축소 (Deploy #145): 이미지 버킷 ObjectCreated → Lambda 가 같은 키에 줄여서 덮어쓴다.
+  규칙은 tools/image-optimize/optimize.py 와 같다. 원본은 덮어쓰기 전에 백업 버킷(GLACIER_IR)으로 복사한다. 서울 리전 전용.
+
+# 배포·버킷 알림 연결은 tools/image-optimize/lambda/deploy.sh (설명: tools/image-optimize/README.md "자동 축소 Lambda")
+# 버킷 알림 설정은 기존 버킷(스택 밖)에 붙이므로 이 템플릿에 없다. deploy.sh 가 기존 알림과 합쳐서 넣는다.
+# 퍼블릭 리포라 계정 ID·배포 ID 등은 여기 적지 않고 파라미터로 받는다.
+
+Parameters:
+  ImageBucket:
+    Type: String
+    Default: dudoong
+  BackupBucket:
+    Type: String
+    Default: dudoong-image-originals
+  CodeBucket:
+    Type: String
+    Description: Lambda 배포 zip 을 올린 버킷
+  CodeKey:
+    Type: String
+    Description: Lambda 배포 zip 키 (내용 해시가 들어가 바뀔 때마다 새 키)
+  DistributionId:
+    Type: String
+    Default: ""
+    Description: 덮어쓴 뒤 무효화할 CloudFront 배포 ID (비우면 무효화 안 함)
+  ReservedConcurrency:
+    Type: Number
+    Default: 5
+
+Conditions:
+  HasDistribution: !Not [!Equals [!Ref DistributionId, ""]]
+
+Resources:
+  OptimizeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: dudoong-image-optimize
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: image-optimize
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt OptimizeLogGroup.Arn
+              # ListBucket: 없는 키 HeadObject 가 403 이 아니라 404 로 오게
+              - Sid: ImageBucket
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:PutObjectAcl]
+                Resource: !Sub arn:aws:s3:::${ImageBucket}/*
+              - Sid: BackupBucket
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub arn:aws:s3:::${BackupBucket}/*
+              - Sid: List
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource:
+                  - !Sub arn:aws:s3:::${ImageBucket}
+                  - !Sub arn:aws:s3:::${BackupBucket}
+              - !If
+                - HasDistribution
+                - Sid: Invalidate
+                  Effect: Allow
+                  Action: cloudfront:CreateInvalidation
+                  Resource: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${DistributionId}
+                - !Ref AWS::NoValue
+
+  OptimizeLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/dudoong-image-optimize
+      RetentionInDays: 30
+
+  OptimizeFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: dudoong-image-optimize
+      Description: 업로드 이미지 자동 축소 (Deploy #145)
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: handler.handler
+      Role: !GetAtt OptimizeRole.Arn
+      Code:
+        S3Bucket: !Ref CodeBucket
+        S3Key: !Ref CodeKey
+      # 6천만 픽셀 PNG(RGBA)를 열고 줄이는 데 1GB 가까이 쓴다. 메모리에 비례해 CPU 도 늘어난다
+      MemorySize: 2048
+      Timeout: 120
+      EphemeralStorage: { Size: 1024 }
+      ReservedConcurrentExecutions: !Ref ReservedConcurrency
+      LoggingConfig:
+        LogGroup: !Ref OptimizeLogGroup
+      Environment:
+        Variables:
+          BACKUP_BUCKET: !Ref BackupBucket
+          DISTRIBUTION_ID: !Ref DistributionId
+
+  # 비동기 호출 실패 시 재시도 2번(기본값), 6시간 안 지난 이벤트만
+  OptimizeInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref OptimizeFunction
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 2
+      MaximumEventAgeInSeconds: 21600
+
+  S3InvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt OptimizeFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !Sub arn:aws:s3:::${ImageBucket}
+      SourceAccount: !Ref AWS::AccountId
+
+  # 실패(예외)가 1시간에 1번이라도 나면 알람. 알림 대상은 붙이지 않는다 (콘솔·CLI 로 확인)
+  OptimizeErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: dudoong-image-optimize-errors
+      AlarmDescription: 업로드 이미지 자동 축소 Lambda 오류 (Deploy #145). 로그 /aws/lambda/dudoong-image-optimize
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref OptimizeFunction
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+Outputs:
+  FunctionArn:
+    Value: !GetAtt OptimizeFunction.Arn
