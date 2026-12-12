@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >
   운영 이미지 비공개 저장소 (Deploy #59). Docker Hub 공개 이미지를 ECR 로 옮긴다.
-  - 저장소 6개 (v2 프론트 dudoong-front 추가, Deploy #84): 버전 태그는 덮어쓰기 불가, 스테이징용 dev 태그만 예외. 최근 10개만 남긴다
+  - 저장소 6개 (v2 프론트 dudoong-front 추가, Deploy #84): 버전 태그는 덮어쓰기 불가, 스테이징용 dev 태그만 예외. 최근 3개만 남긴다 (#139)
   - 받기(pull): 운영·스테이징 EC2 인스턴스 역할만 (IMDSv2 자격 증명만)
   - 올리기(push): 이미지를 만드는 리포의 GitHub Actions 만 (OIDC, 리포·태그별 자기 저장소만)
   비용: VPC 엔드포인트 없이 퍼블릭 엔드포인트 + IAM 으로만 막는다. 같은 리전 ECR→EC2 전송·기본 스캔 무료 → 저장 용량만
@@ -26,11 +26,11 @@ Mappings:
   Lifecycle:
     Policy:
       # 1) 덮어써져 태그가 없어진 이미지(옛 dev)는 7일 뒤 삭제 — 태그 있는 멀티아키 목록이 가리키는 하위 이미지는 지우지 않는다
-      # 2) 태그 있는 이미지는 최근 10개만 (롤백 여유)
+      # 2) 태그 있는 이미지는 최근 3개만 (운영 + 스테이징 + 롤백 1개, #139). 기간 기준은 오래 재배포 안 한 운영 이미지를 지우므로 쓰지 않는다
       Text: >-
         {"rules":[
         {"rulePriority":1,"description":"untagged 7d","selection":{"tagStatus":"untagged","countType":"sinceImagePushed","countUnit":"days","countNumber":7},"action":{"type":"expire"}},
-        {"rulePriority":2,"description":"keep last 10","selection":{"tagStatus":"tagged","tagPatternList":["*"],"countType":"imageCountMoreThan","countNumber":10},"action":{"type":"expire"}}
+        {"rulePriority":2,"description":"keep last 3 tagged (prod+staging+rollback)","selection":{"tagStatus":"tagged","tagPatternList":["*"],"countType":"imageCountMoreThan","countNumber":3},"action":{"type":"expire"}}
         ]}
 
 Resources:
