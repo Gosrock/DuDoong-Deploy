@@ -6,3 +6,5 @@ COPY ./tls.conf /etc/nginx/tls.conf
 COPY ./admin_ip_acl.conf /etc/nginx/admin_ip_acl.conf
 COPY ./default.conf /etc/nginx/conf.d/default.conf
 COPY ./geo /etc/nginx/geo
+COPY ./start.sh /start.sh
+CMD ["/bin/bash", "/start.sh"]
