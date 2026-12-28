@@ -12,7 +12,7 @@ services:
       - redis-data:/data
   backend:
     restart: unless-stopped
-    image: "${ECR_REGISTRY:?}/dudoong-api:2.5.36"
+    image: "${ECR_REGISTRY:?}/dudoong-api:2.5.37"
     container_name: backend
     env_file:
       - .env
