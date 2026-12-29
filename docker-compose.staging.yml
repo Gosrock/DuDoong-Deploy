@@ -12,7 +12,7 @@ services:
       - redis-data:/data
   backend:
     restart: unless-stopped
-    image: "${ECR_REGISTRY:?}/dudoong-api:2.5.37"
+    image: "${ECR_REGISTRY:?}/dudoong-api:2.5.38"
     container_name: backend
     env_file:
       - .env
@@ -66,7 +66,7 @@ services:
       - TZ=Asia/Seoul
   internal-admin:
     restart: unless-stopped
-    image: "${ECR_REGISTRY:?}/dudoong-internal-admin:0.9.6"
+    image: "${ECR_REGISTRY:?}/dudoong-internal-admin:0.9.7"
     container_name: internal-admin
     network_mode: "host"
     environment:
