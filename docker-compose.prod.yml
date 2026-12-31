@@ -14,8 +14,8 @@ services:
     restart: unless-stopped
     image: "${ECR_REGISTRY:?}/dudoong-api:2.5.38"
     container_name: backend
-    # 재기동할 때 처리 중이던 요청(최대 30초)과 남은 결제 취소(최대 40초)를 마치고 끄게 기다린다. 기본값은 10초
-    stop_grace_period: 90s
+    # 재기동할 때 처리 중이던 요청과 남은 결제 취소·알림(합쳐 최대 85초)을 마치고 끄게 기다린다. 기본값은 10초
+    stop_grace_period: 120s
     env_file:
       - .env
     network_mode: "host"
