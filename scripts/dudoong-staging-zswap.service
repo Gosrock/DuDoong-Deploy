@@ -1,10 +1,11 @@
 [Unit]
 Description=DuDoong staging: compress swapped memory in RAM (zswap)
+Before=docker.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c 'echo zsmalloc > /sys/module/zswap/parameters/zpool; echo lzo-rle > /sys/module/zswap/parameters/compressor; echo 25 > /sys/module/zswap/parameters/max_pool_percent; echo 0 > /proc/sys/vm/page-cluster; echo Y > /sys/module/zswap/parameters/enabled; grep -q Y /sys/module/zswap/parameters/enabled'
+ExecStart=/bin/sh -c 'echo zsmalloc > /sys/module/zswap/parameters/zpool; echo lzo-rle > /sys/module/zswap/parameters/compressor; echo 25 > /sys/module/zswap/parameters/max_pool_percent; echo 0 > /proc/sys/vm/page-cluster; echo Y > /sys/module/zswap/parameters/enabled; grep -H . /sys/module/zswap/parameters/*; grep -q Y /sys/module/zswap/parameters/enabled'
 
 [Install]
 WantedBy=multi-user.target
