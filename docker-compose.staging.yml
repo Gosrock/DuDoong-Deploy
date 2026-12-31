@@ -26,6 +26,10 @@ services:
       # 다른 사이트에서 온 변경 요청 차단, 카카오 로그인 state 필수 (Backend #1068). v1 화면은 state 를 보내지 않아 운영은 v2 전환 뒤 켠다
       - AUTH_ORIGIN_CHECK_ENFORCE=true
       - AUTH_OAUTH_STATE_REQUIRED=true
+      # 메모리 911MB 서버에서 큰 메모리 정리(Full GC)가 반복돼 수십 초씩 멈추던 것을 줄인다. 스테이징 전용.
+      # 늘 들고 있는 데이터(약 155MB)가 기본 Old 영역(152MB)보다 커서 정리가 끝없이 돌았다 → 힙 크기는 그대로 두고 Young 을 40MB 로 줄여 Old 를 184MB 로.
+      # 객체 헤더 압축(JDK 25)과 C1 컴파일러만 쓰기로 자바 전체 메모리를 약 80MB 줄인다. 서버를 2GB 로 올리면 이 줄을 지운다
+      - JAVA_TOOL_OPTIONS=-XX:+UseCompactObjectHeaders -XX:TieredStopAtLevel=1 -XX:ReservedCodeCacheSize=64m -Xmx224m -Xmn40m
     logging:
       driver: awslogs
       options:
