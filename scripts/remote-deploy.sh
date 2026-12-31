@@ -37,6 +37,18 @@ if [ "$NAME" = staging ]; then
   sudo systemctl is-enabled --quiet dudoong-staging-dns.service || sudo systemctl enable dudoong-staging-dns.service
 fi
 
+# 스테이징: 디스크 스왑 앞에 메모리 압축(zswap)을 둔다. 밀려난 메모리를 디스크 대신 압축해 메모리에 둬 멈춤을 줄인다.
+# 부팅 때마다 풀리는 값이라 유닛으로 켠다 (멱등). 실패해도 배포는 계속한다
+if [ "$NAME" = staging ]; then
+  ZUNIT=/etc/systemd/system/dudoong-staging-zswap.service
+  if ! sudo cmp -s "$DIR/scripts/dudoong-staging-zswap.service" "$ZUNIT"; then
+    sudo install -m 644 "$DIR/scripts/dudoong-staging-zswap.service" "$ZUNIT"
+    sudo systemctl daemon-reload
+  fi
+  sudo systemctl enable --quiet dudoong-staging-zswap.service || echo "zswap 유닛 enable 실패 (배포는 계속)"
+  sudo systemctl restart dudoong-staging-zswap.service || echo "zswap 켜기 실패 (배포는 계속)"
+fi
+
 # 운영 이미지는 ECR 비공개 저장소에서 받는다 (Deploy #59). compose 의 ${ECR_REGISTRY} 로 넘긴다
 REGISTRY=$(sh "$DIR/scripts/ecr-login.sh")
 
