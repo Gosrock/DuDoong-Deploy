@@ -9,7 +9,7 @@
 |---|---|---|
 | 실행 위치 | 센터 EC2 (상시 켜짐, 월 ~$15) | ECS Fargate (실행할 때만, 월 $1 미만) |
 | 스케줄 | Jenkins cron | EventBridge Scheduler (`infra/batch.yml`) |
-| 이미지 | `water0641/dudoong-batch:latest` (=1.0.5-1) | ECR `dudoong-batch:1.0.5-1` (같은 이미지, 태그 고정) |
+| 이미지 | `water0641/dudoong-batch:latest` (=1.0.5-1) | ECR `dudoong-batch:2.0.0` (2027-01-02 교체. 처음 이전 때는 같은 이미지 1.0.5-1) |
 | env | 센터 `/root/dudoong/.env.prod` | SSM `/dudoong/env/batch` (같은 파일, ECS 가 직접 주입) |
 | Redis | 센터 redis 컨테이너 | 같은 태스크의 Redis 사이드카 (`REDIS_HOST=localhost`) |
 | 수동 실행 | Jenkins "Build" | Actions "Batch Run (manual)" |
@@ -69,7 +69,10 @@ Actions **"Batch Run (manual)"**
 
 ## 알아둘 것
 
-- 이미지는 2023-07 빌드(Java 시절 코드)를 그대로 쓴다. dev(Kotlin) 코드 batch 이미지로 바꾸는 건 별도 이슈 — Boot 3 배치 실행 설정과 **Spring Batch 5 메타데이터 스키마 마이그레이션**을 확인한 뒤 Backend `Batch-vX.Y.Z` 태그(ECR `dudoong-batch:X.Y.Z` 로 바로 푸시, Backend #825) → SSM `/dudoong/infra/batch-image-tag` 변경 → "Infra Deploy (batch)" (템플릿 기본값만 바꾸는 PR은 기존 스택에 반영되지 않는다)
+- 이미지는 Backend dev(Kotlin) 코드로 만든 `2.0.0` 을 쓴다 (2027-01-02 교체, Backend #1147). 새 이미지로 바꾸는 순서: Backend `Batch-vX.Y.Z` 태그(ECR `dudoong-batch:X.Y.Z` 로 바로 푸시) → 필요한 DDL·SSM 값 확인 → SSM `/dudoong/infra/batch-image-tag` 변경 → "Infra Deploy (batch)" 실행·승인 (템플릿 기본값만 바꾸는 PR은 기존 스택에 반영되지 않는다)
+- **옛 이미지로 되돌리기**: SSM `/dudoong/infra/batch-image-tag` = `1.0.5-1` → "Infra Deploy (batch)". 배치 이력은 새 이미지가 `BATCH6_*`, 옛 이미지가 `BATCH_*` 를 쓴다. 옛 테이블을 지우지 않는다
+- 새 이미지는 `PHONE_ENC_KEYS` 가 있어야 정산 알림톡을 보낸다 (`/dudoong/env/batch`). 키를 바꾸면 배치 값도 함께 바꾼다
+- 이력 테이블이 달라서, 교체 전에 이미 돈 날짜의 `슬랙유저통계` 를 새 이미지로 다시 돌리면 슬랙이 한 번 더 간다
 - 실패 알림 (SNS 메일, SSM `/dudoong/infra/alert-email`)
   - `app` 컨테이너가 0이 아닌 코드로 끝남
   - 태스크가 시작조차 못 함 (이미지 pull 실패, env 파일 없음 등)
