@@ -24,7 +24,7 @@ on:
         required: false
         default: ""
       date:
-        description: 슬랙유저통계 기준 날짜 yyyy-MM-dd (비우면 오늘, KST). 이미 성공한 날짜는 다시 돌지 않는다
+        description: 슬랙유저통계 기준 날짜 yyyy-MM-dd (비우면 오늘, KST). 이미 성공한 날짜는 다시 돌지 않는다(2027-01-02 배치 교체 전 날짜는 다시 돈다)
         required: false
         default: ""
 
