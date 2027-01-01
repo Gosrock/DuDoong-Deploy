@@ -42,7 +42,7 @@ services:
         awslogs-stream: "front"
   admin:
     restart: unless-stopped
-    image: "${ECR_REGISTRY:?}/dudoong-admin:1.4.0"
+    image: "${ECR_REGISTRY:?}/dudoong-admin:1.4.1"
     container_name: admin
     network_mode: "host"
     environment:
