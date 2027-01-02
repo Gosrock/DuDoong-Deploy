@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""스테이징에 새로 반영된 디자인 이슈(Design Sync)를 디스코드에 알린다.
+
+사용: notify-design.py <상태 파일> [--new <커밋>] [--dry-run]
+- 상태 파일: 지난번에 알린 프론트 커밋. 없으면 이번 커밋만 적고 보내지 않는다(옛 이슈가 한꺼번에 나가지 않게).
+- 지금 떠 있는 프론트 커밋은 스테이징 첫 화면의 ?dpl=<커밋> 에서 읽는다.
+- DISCORD_DESIGN_WEBHOOK 이 없거나 --dry-run 이면 내용만 출력하고 상태를 바꾸지 않는다.
+"""
+import argparse
+import json
+import os
+import pathlib
+import re
+import subprocess
+import urllib.request
+
+OWNER, NAME = "Gosrock", "dudoong-frontend-v2"
+STAGING = "https://staging.dudoong.com"
+LABEL = "Design Sync"
+LIMIT = 1900  # 디스코드 글자 수 상한은 2000
+UA = "staging-design-notify/1.0"
+
+
+def gh(*args):
+    return json.loads(subprocess.run(["gh", "api", *args], check=True, capture_output=True, text=True).stdout)
+
+
+def live_commit():
+    req = urllib.request.Request(STAGING + "/", headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=20) as res:
+        found = re.search(r"dpl=([0-9a-f]{40})", res.read().decode("utf-8", "replace"))
+    if not found:
+        raise SystemExit("스테이징 첫 화면에서 프론트 커밋을 찾지 못했다")
+    return found.group(1)
+
+
+def merged_prs(old, new):
+    """old 다음부터 new 까지의 PR 번호. 스쿼시 머지 제목 끝의 (#번호)를 읽는다. 되돌린 배포면 비어 있다."""
+    pages = gh("--paginate", "--slurp", f"repos/{OWNER}/{NAME}/compare/{old}...{new}?per_page=100")
+    titles = [c["commit"]["message"].splitlines()[0] for page in pages for c in page["commits"]]
+    return [int(m.group(1)) for t in titles if (m := re.search(r"\(#(\d+)\)$", t))]
+
+
+def design_issues(prs):
+    query = """query($o:String!,$n:String!,$p:Int!){repository(owner:$o,name:$n){pullRequest(number:$p){
+      closingIssuesReferences(first:50){nodes{number title body url state labels(first:20){nodes{name}}}}}}}"""
+    found = {}
+    for pr in prs:
+        data = gh("graphql", "-f", f"query={query}", "-f", f"o={OWNER}", "-f", f"n={NAME}", "-F", f"p={pr}")
+        pull = data["data"]["repository"]["pullRequest"]
+        for issue in pull["closingIssuesReferences"]["nodes"] if pull else []:
+            if issue["state"] == "CLOSED" and LABEL in [x["name"] for x in issue["labels"]["nodes"]]:
+                found[issue["number"]] = issue
+    return [found[n] for n in sorted(found)]
+
+
+def line(issue):
+    title = re.sub(r"^\[[^\]]*\]\s*", "", issue["title"])
+    screen, _, change = title.partition(" — ")
+    clean = lambda s: re.sub(r"([\\*_~`|\[\]<>])", r"\\\1", s.strip())
+    text = f"· **{clean(screen)}**" + (f": {clean(change)}" if change else "")
+    figma = re.search(r"\((https://www\.figma\.com/[^)\s>]+)\)", issue["body"] or "")
+    name, url = ("피그마", figma.group(1)) if figma else ("이슈", issue["url"])
+    return f"{text} ([{name}](<{url}>))"
+
+
+def message(issues):
+    head = f"🎨 스테이징에 디자인 {len(issues)}건이 반영됐어요\n<{STAGING}>\n"
+    tail = "\n괜찮으면 ✅, 다르면 이 글에 답글로 남겨 주세요"
+    lines = []
+    for index, issue in enumerate(issues):
+        rest = f"\n· 그 밖에 {len(issues) - index}건"
+        if len(head + "\n".join([*lines, line(issue)]) + rest + tail) > LIMIT:
+            lines.append(rest.strip())
+            break
+        lines.append(line(issue))
+    return head + "\n".join(lines) + tail
+
+
+def send(webhook, content):
+    # 이슈 제목에 @everyone 이 있어도 아무도 부르지 않게 한다
+    body = json.dumps({"content": content, "allowed_mentions": {"parse": []}}).encode()
+    req = urllib.request.Request(webhook, body, {"Content-Type": "application/json", "User-Agent": UA})
+    urllib.request.urlopen(req, timeout=20).close()
+
+
+def main():
+    args = argparse.ArgumentParser()
+    args.add_argument("state", type=pathlib.Path)
+    args.add_argument("--new")
+    args.add_argument("--dry-run", action="store_true")
+    args = args.parse_args()
+    webhook = os.environ.get("DISCORD_DESIGN_WEBHOOK", "")
+    preview = args.dry_run or not webhook
+
+    new = args.new or live_commit()
+    old = args.state.read_text().strip() if args.state.exists() else ""
+    print(f"프론트 커밋: {old[:7] or '기록 없음'} → {new[:7]}")
+    issues = design_issues(merged_prs(old, new)) if old and old != new else []
+    if issues:
+        content = message(issues)
+        print(content)
+        if not preview:
+            send(webhook, content)
+    else:
+        print("새로 알릴 디자인 이슈 없음")
+    if preview:
+        print("(미리보기 — 보내지 않음)")
+        return
+    args.state.parent.mkdir(parents=True, exist_ok=True)
+    args.state.write_text(new + "\n")
+
+
+if __name__ == "__main__":
+    main()
