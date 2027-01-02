@@ -4,7 +4,7 @@
 사용: notify-design.py <상태 파일> [--new <커밋>] [--dry-run]
 - 상태 파일: 지난번에 알린 프론트 커밋. 없으면 이번 커밋만 적고 보내지 않는다(옛 이슈가 한꺼번에 나가지 않게).
 - 지금 떠 있는 프론트 커밋은 스테이징 첫 화면의 ?dpl=<커밋> 에서 읽는다.
-- DISCORD_DESIGN_WEBHOOK 이 없거나 --dry-run 이면 내용만 출력하고 상태를 바꾸지 않는다.
+- DISCORD_BOT_TOKEN·DISCORD_DESIGN_CHANNEL_ID 중 하나라도 없거나 --dry-run 이면 내용만 출력하고 상태를 바꾸지 않는다.
 """
 import argparse
 import json
@@ -18,7 +18,8 @@ OWNER, NAME = "Gosrock", "dudoong-frontend-v2"
 STAGING = "https://staging.dudoong.com"
 LABEL = "Design Sync"
 LIMIT = 1900  # 디스코드 글자 수 상한은 2000
-UA = "staging-design-notify/1.0"
+UA = "DiscordBot (https://github.com/Gosrock/DuDoong-Deploy, 1.0)"
+DISCORD = os.environ.get("DISCORD_API", "https://discord.com/api/v10")  # 시험 때만 바꾼다
 
 
 def gh(*args):
@@ -77,10 +78,11 @@ def message(issues):
     return head + "\n".join(lines) + tail
 
 
-def send(webhook, content):
+def send(token, channel, content):
     # 이슈 제목에 @everyone 이 있어도 아무도 부르지 않게 한다
     body = json.dumps({"content": content, "allowed_mentions": {"parse": []}}).encode()
-    req = urllib.request.Request(webhook, body, {"Content-Type": "application/json", "User-Agent": UA})
+    headers = {"Authorization": f"Bot {token}", "Content-Type": "application/json", "User-Agent": UA}
+    req = urllib.request.Request(f"{DISCORD}/channels/{channel}/messages", body, headers)
     urllib.request.urlopen(req, timeout=20).close()
 
 
@@ -90,8 +92,9 @@ def main():
     args.add_argument("--new")
     args.add_argument("--dry-run", action="store_true")
     args = args.parse_args()
-    webhook = os.environ.get("DISCORD_DESIGN_WEBHOOK", "")
-    preview = args.dry_run or not webhook
+    token = os.environ.get("DISCORD_BOT_TOKEN", "")
+    channel = os.environ.get("DISCORD_DESIGN_CHANNEL_ID", "")
+    preview = args.dry_run or not (token and channel)
 
     new = args.new or live_commit()
     old = args.state.read_text().strip() if args.state.exists() else ""
@@ -101,7 +104,7 @@ def main():
         content = message(issues)
         print(content)
         if not preview:
-            send(webhook, content)
+            send(token, channel, content)
     else:
         print("새로 알릴 디자인 이슈 없음")
     if preview:

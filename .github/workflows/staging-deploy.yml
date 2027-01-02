@@ -55,7 +55,7 @@ jobs:
 
       # 새로 반영된 디자인 이슈를 디스코드에 알린다. 실패해도 배포(와 뒤의 운영 배포)는 막지 않는다.
       # 지난번에 알린 프론트 커밋은 Actions 캐시에 둔다. 캐시가 없으면 이번 커밋만 적고 다음 배포부터 알린다.
-      # secret DISCORD_DESIGN_WEBHOOK 이 없으면 로그에 미리보기만 남긴다.
+      # 환경 DuDoong-Staging 의 secret DISCORD_BOT_TOKEN·variable DISCORD_DESIGN_CHANNEL_ID 가 없으면 로그에 미리보기만 남긴다.
       - name: restore design notify state
         if: ${{ env.SKIP != 'true' }}
         continue-on-error: true
@@ -72,7 +72,8 @@ jobs:
         timeout-minutes: 3
         env:
           GH_TOKEN: ${{ github.token }}
-          DISCORD_DESIGN_WEBHOOK: ${{ secrets.DISCORD_DESIGN_WEBHOOK }}
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          DISCORD_DESIGN_CHANNEL_ID: ${{ vars.DISCORD_DESIGN_CHANNEL_ID }}
         run: python3 scripts/notify-design.py .design-notify/commit
 
       - name: save design notify state
