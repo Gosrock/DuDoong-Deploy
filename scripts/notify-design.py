@@ -22,8 +22,15 @@ UA = "DiscordBot (https://github.com/Gosrock/DuDoong-Deploy, 1.0)"
 DISCORD = os.environ.get("DISCORD_API", "https://discord.com/api/v10")  # 시험 때만 바꾼다
 
 
+class GhError(Exception):
+    pass
+
+
 def gh(*args):
-    return json.loads(subprocess.run(["gh", "api", *args], check=True, capture_output=True, text=True).stdout)
+    done = subprocess.run(["gh", "api", *args], capture_output=True, text=True)
+    if done.returncode:
+        raise GhError(done.stderr.strip())
+    return json.loads(done.stdout)
 
 
 def live_commit():
@@ -36,8 +43,10 @@ def live_commit():
 
 
 def merged_prs(old, new):
-    """old 다음부터 new 까지의 PR 번호. 스쿼시 머지 제목 끝의 (#번호)를 읽는다. 되돌린 배포면 비어 있다."""
+    """old 다음부터 new 까지의 PR 번호(스쿼시 머지 제목 끝의 (#번호)). 옛 버전으로 되돌린 배포면 None."""
     pages = gh("--paginate", "--slurp", f"repos/{OWNER}/{NAME}/compare/{old}...{new}?per_page=100")
+    if pages[0]["status"] == "behind":
+        return None
     titles = [c["commit"]["message"].splitlines()[0] for page in pages for c in page["commits"]]
     return [int(m.group(1)) for t in titles if (m := re.search(r"\(#(\d+)\)$", t))]
 
@@ -99,7 +108,20 @@ def main():
     new = args.new or live_commit()
     old = args.state.read_text().strip() if args.state.exists() else ""
     print(f"프론트 커밋: {old[:7] or '기록 없음'} → {new[:7]}")
-    issues = design_issues(merged_prs(old, new)) if old and old != new else []
+    prs = []
+    if not old:
+        print("::warning::지난 알림 기록이 없다(첫 실행 또는 캐시 만료). 이번 커밋부터 다시 센다")
+    elif old != new:
+        try:
+            prs = merged_prs(old, new)
+        except GhError as error:
+            if "HTTP 404" not in str(error):
+                raise
+            print(f"::warning::지난 커밋 {old[:7]} 을 찾을 수 없다. 이번 커밋부터 다시 센다")
+    if prs is None:
+        print("옛 버전으로 되돌린 배포 — 알리지 않고 기록도 그대로 둔다")
+        return
+    issues = design_issues(prs)
     if issues:
         content = message(issues)
         print(content)

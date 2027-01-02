@@ -59,6 +59,7 @@ jobs:
       - name: restore design notify state
         if: ${{ env.SKIP != 'true' }}
         continue-on-error: true
+        timeout-minutes: 2
         uses: actions/cache/restore@v4
         with:
           path: .design-notify
@@ -79,6 +80,7 @@ jobs:
       - name: save design notify state
         if: ${{ env.SKIP != 'true' && steps.design.outcome == 'success' && hashFiles('.design-notify/commit') != '' }}
         continue-on-error: true
+        timeout-minutes: 2
         uses: actions/cache/save@v4
         with:
           path: .design-notify
